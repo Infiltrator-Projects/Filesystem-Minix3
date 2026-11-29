@@ -1316,13 +1316,19 @@ static int metadata_get(void *volume,const char *path,IfsFsMetadataV2 *out)
     }
     return v2_leave_operation(IFS_FS_OK);
 }
+static int is_device_property(const char *key)
+{
+    const char *expected=IFS_FS_DEVICE_PROPERTY;
+    while(*key&&*expected&&*key==*expected){++key;++expected;}
+    return *key==*expected;
+}
 static int device_get(void *volume,const char *path,const char *key,void *data,uint32_t capacity,uint32_t *bytes)
 {
     if(!key||!bytes||(!data&&capacity))return IFS_FS_INVALID;
     *bytes=0;
     if(!v2_enter_operation())return IFS_FS_BUSY;
     if(!live(volume))return v2_leave_operation(IFS_FS_INVALID);
-    if(strcmp(key,IFS_FS_DEVICE_PROPERTY))return v2_leave_operation(IFS_FS_NOT_FOUND);
+    if(!is_device_property(key))return v2_leave_operation(IFS_FS_NOT_FOUND);
     IfsMinixInode inode;last_read_error=IFS_FS_OK;
     int rc=resolve(path,&inode,NULL,NULL);if(rc)return v2_leave_operation(rc);
     if((inode.mode&0xf000u)!=0020000u&&(inode.mode&0xf000u)!=0060000u)return v2_leave_operation(IFS_FS_NOT_FOUND);
@@ -1366,7 +1372,7 @@ static int device_set_impl(void *volume,const char *path,const char *key,const v
 {
     int rc=mut_allowed(volume);if(rc)return rc;
     if(!key||!data||flags||bytes!=sizeof(IfsFsDeviceNumberV2))return IFS_FS_INVALID;
-    if(strcmp(key,IFS_FS_DEVICE_PROPERTY))return IFS_FS_UNSUPPORTED;
+    if(!is_device_property(key))return IFS_FS_UNSUPPORTED;
     IfsFsDeviceNumberV2 dev;memcpy(&dev,data,sizeof(dev));
     if(dev.major_number>255u||dev.minor_number>255u)return IFS_FS_INVALID;
     IfsMinixInode node;last_read_error=IFS_FS_OK;

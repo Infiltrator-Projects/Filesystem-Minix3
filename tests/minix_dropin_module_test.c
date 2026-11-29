@@ -66,7 +66,10 @@ static int common_write(void *ctx,uint64_t at,const void *src,uint32_t length)
 {
     if(at%common_sector || length%common_sector || length>common_sector)
         return -1;
-    return io_write(ctx,at,src,length);
+    /* Common V2 now performs native metadata transactions. The older
+     * internal overwrite-only fixture retains its data-zone restriction. */
+    if(at>sizeof disk || length>sizeof disk-at)return -1;
+    (void)ctx;memcpy(disk+(size_t)at,src,length);++writes;return 0;
 }
 static void *common_alloc(void *ctx, size_t bytes)
 {
