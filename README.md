@@ -1,4 +1,6 @@
-# Filesystem-Minix
+# Filesystem-Minix3
+
+> **Current repository boundary — MINIX filesystem version 3.** The intended independent provider is the V3 format (magic `0x4D5A`, 64-byte inode records, 32-bit directory inode numbers and 60-byte names). V1 and V2, including their short/long filename modes, belong to [Filesystem-Minix1](https://github.com/Infiltrator-Projects/Filesystem-Minix1) and [Filesystem-Minix2](https://github.com/Infiltrator-Projects/Filesystem-Minix2). The source presently retains the combined V1/V2/V3 implementation and legacy `minix` / `MINIX.so` identity. Code, package and Common V2 identity separation are outstanding; earlier combined-provider completion and qualification records are historical evidence, not proof of a separated V3 provider. Native V3 geometry remains a mode within this repository.
 
 ## 1. Purpose and format scope
 
@@ -37,6 +39,6 @@ The original-format reference and historical migration notes describe different 
 
 The [engineering reference](docs/Minix-TECHNICAL-REFERENCE.md) adds field-level original-format guidance. The PDF and editable reference contain one integrated manual.
 
-## Implementation completion
+## Historical combined-provider implementation completion
 
-**Implementation complete — testing pending**, against the canonical Linux Minix V1/V2/V3 format profiles represented by this repository. All five native signatures, 1 KiB legacy geometry and supported V3 block sizes are implemented. The canonical Linux reader explicitly rejects nonzero zone shifts, so that unsupported historical geometry does not extend the present scope. Minix has no native ACL, volume label, snapshots, general journal or unrelated extended attributes. Firmware exposes the shared read engine; physical BOOT and independent original-media qualification remain separate. No new release is asserted here.
+**Historical combined-provider record: implementation complete within its then-defined scope — testing pending**, against the canonical Linux Minix V1/V2/V3 format profiles represented by this repository. All five native signatures, 1 KiB legacy geometry and supported V3 block sizes are implemented. The canonical Linux reader explicitly rejects nonzero zone shifts, so that unsupported historical geometry does not extend the present scope. Minix has no native ACL, volume label, snapshots, general journal or unrelated extended attributes. Firmware exposes the shared read engine; physical BOOT and independent original-media qualification remain separate. No new release is asserted here.

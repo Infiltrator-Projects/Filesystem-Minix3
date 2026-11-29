@@ -1,5 +1,7 @@
 # Minix filesystem — implementation and qualification
 
+> **Current repository boundary — MINIX filesystem version 3.** The intended independent provider is the V3 format (magic `0x4D5A`, 64-byte inode records, 32-bit directory inode numbers and 60-byte names). V1 and V2, including their short/long filename modes, belong to [Filesystem-Minix1](https://github.com/Infiltrator-Projects/Filesystem-Minix1) and [Filesystem-Minix2](https://github.com/Infiltrator-Projects/Filesystem-Minix2). The source presently retains the combined V1/V2/V3 implementation and legacy `minix` / `MINIX.so` identity. Code, package and Common V2 identity separation are outstanding; earlier combined-provider completion and qualification records are historical evidence, not proof of a separated V3 provider. Native V3 geometry remains a mode within this repository.
+
 ## Current production architecture
 
 The independent `MINIX.so` is the canonical installed filesystem provider. The hosted descriptor declares probe, mount, stat, directory enumeration, read, write, create and V3 format. Writable operations check exclusive durable host access. The canonical entry point is `infiltrator_filesystem_api_v2`. Consumers must negotiate the actual profile and operation masks and use bounded, partition-relative host I/O. A source-level callback does not by itself establish that every format variant or host profile is qualified.
