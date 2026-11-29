@@ -1026,6 +1026,7 @@ static int guarded_map_file(void *volume,const char *path,uint64_t first,
 }
 
 #if !defined(IFS_MINIX_FIRMWARE_BUILD)
+#include "minix_check.h"
 #include "minix_relocation.h"
 /* Walk a verified native bitmap, including bytes outside the data heap. */
 static int bitmap_page(uint64_t first,uint64_t limit,uint64_t base,uint64_t end,
@@ -1301,12 +1302,12 @@ static const IfsFsVolumeOpsV2 volume_ops={
              IFS_FS_GROUP_VOLUME,0u,
              IFS_FS_VOLUME_QUERY|IFS_FS_VOLUME_SYNC
 #if !defined(IFS_MINIX_FIRMWARE_BUILD)
-             |IFS_FS_VOLUME_FORMAT
+             |IFS_FS_VOLUME_FORMAT|IFS_FS_VOLUME_CHECK|IFS_FS_VOLUME_REPAIR
 #endif
     },
     .query=guarded_volume_query,.sync=guarded_volume_sync
 #if !defined(IFS_MINIX_FIRMWARE_BUILD)
-    ,.format=guarded_format_v3
+    ,.format=guarded_format_v3,.check=guarded_check,.repair=guarded_repair
 #endif
 };
 /* Report real native ownership and mode, never synthetic POSIX defaults.

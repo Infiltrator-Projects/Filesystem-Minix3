@@ -413,7 +413,7 @@ static int mr_recover(void *volume,uint32_t flags,uint64_t *repaired)
     MrIntent j={0};int state=0;
     int rc=mr_journal_read(&j,&state);
     if(rc!=IFS_FS_OK)return rc;
-    if(!state)return IFS_FS_UNSUPPORTED;
+    if(!state)return mc_scan(volume,flags,repaired,1);
     if(state==2) {
         rc=mr_replay(&j);
         if(rc!=IFS_FS_OK)return rc;
