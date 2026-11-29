@@ -20,3 +20,7 @@ C regression test now corrupts the reserved first zmap bit on genuine
 synthetic Minix V1/V2/V3 media and verifies the V2 mount rejects it
 without manufacturing a free-space result; restoration must then pass.
 The earlier real free data-zone measurement remains unchanged.
+
+## Native implementation completion — 29 November 2026
+
+The historical overwrite-only and V3-only limitations above have been superseded on main. V1/V2/V3 namespace mutation, native sparse data, truncate, links, special nodes, metadata, handles, five formatter selectors, allocation maps, sparse relocation, integrity verification and conservative orphan recovery are implemented through Common V2. Implementation complete — testing pending, within canonical Linux Minix scope. Retain the existing V3 redo identity and never introduce it to foreign media. Testing, release qualification and optional optimisation are separate.

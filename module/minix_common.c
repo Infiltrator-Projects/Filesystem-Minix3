@@ -1363,6 +1363,20 @@ static int guarded_format_v3(const IfsFsHostRuntimeV2 *h,uint32_t variant,
 
 #endif /* hosted format */
 
+#if !defined(IFS_MINIX_FIRMWARE_BUILD)
+static int minix_default_profile(IfsFsFormatProfileV2 *p)
+{
+    if(!p||p->structure_bytes<sizeof(*p))return IFS_FS_INVALID;
+    *p=(IfsFsFormatProfileV2){.structure_bytes=sizeof(*p),.format_variant=3,.probe_variant=3,
+        .minimum_bytes=65536u,.recommended_bytes=UINT64_C(16777216),
+        .maximum_bytes=0,.layout=IFS_FS_LAYOUT_MULTI_EXTENT};
+    return IFS_FS_OK;
+}
+static const IfsFsFormatProfileOpsV2 format_profile={
+    .header={IFS_FS_GROUP_ABI_V2,sizeof(format_profile),IFS_FS_GROUP_FORMAT_PROFILE,0,IFS_FS_FORMAT_PROFILE_DEFAULT},
+    .get_default=minix_default_profile
+};
+#endif
 static const IfsFsVolumeOpsV2 volume_ops={
     .header={IFS_FS_GROUP_ABI_V2,sizeof(IfsFsVolumeOpsV2),
              IFS_FS_GROUP_VOLUME,0u,
@@ -1512,6 +1526,7 @@ static const IfsFsGroupHeaderV2 *query_group(
 #if !defined(IFS_MINIX_FIRMWARE_BUILD)
     if(id==IFS_FS_GROUP_ALLOCATION)return &allocation_group.header;
     if(id==IFS_FS_GROUP_HANDLES)return &handles_ops.header;
+    if(id==IFS_FS_GROUP_FORMAT_PROFILE)return &format_profile.header;
 #endif
     if(id==IFS_FS_GROUP_METADATA)return &metadata_ops.header;
     return NULL;
@@ -1529,7 +1544,7 @@ static const IfsFsModuleApiV2 api={
         IFS_FS_GROUP_BIT(IFS_FS_GROUP_VOLUME)|
         IFS_FS_GROUP_BIT(IFS_FS_GROUP_DEFRAG)|
 #if !defined(IFS_MINIX_FIRMWARE_BUILD)
-        IFS_FS_GROUP_BIT(IFS_FS_GROUP_ALLOCATION)|IFS_FS_GROUP_BIT(IFS_FS_GROUP_HANDLES)|
+        IFS_FS_GROUP_BIT(IFS_FS_GROUP_ALLOCATION)|IFS_FS_GROUP_BIT(IFS_FS_GROUP_HANDLES)|IFS_FS_GROUP_BIT(IFS_FS_GROUP_FORMAT_PROFILE)|
 #endif
         IFS_FS_GROUP_BIT(IFS_FS_GROUP_METADATA),query_group
 };

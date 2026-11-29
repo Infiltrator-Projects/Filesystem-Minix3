@@ -6,15 +6,15 @@ Minix filesystem; variants are selected from native disk signatures. This reposi
 
 ## 2. On-disk architecture and invariants
 
-Superblock geometry, inode and zone bitmaps and direct/indirect zone mappings are format-specific. The V3 mutation path distinguishes appending at EOF from unsupported sparse writes.
+Superblock geometry, inode and zone bitmaps and direct/indirect zone mappings are format-specific. V1/V2/V3 share staged allocation and namespace mutation with version-specific inode, directory and pointer widths; sparse files retain native unallocated holes.
 
 ## 3. Common V2 implementation and capabilities
 
-The hosted descriptor declares probe, mount, stat, directory enumeration, read, write, create and V3 format. Writable operations check exclusive durable host access. The canonical entry point is `infiltrator_filesystem_api_v2`. Consumers must negotiate the actual profile and operation masks and use bounded, partition-relative host I/O. A source-level callback does not by itself establish that every format variant or host profile is qualified.
+The hosted descriptor exposes the native core namespace, file data and truncation operations, inode-based handles, directory cursors, metadata and links, native format for all five signatures, allocation mapping, defragmentation, checking and unambiguous repair. Writable operations check exclusive durable host access. The canonical entry point is `infiltrator_filesystem_api_v2`. Consumers must negotiate the actual profile and operation masks and use bounded, partition-relative host I/O. A source-level callback does not by itself establish that every format variant or host profile is qualified.
 
 ## 4. Integrity, mutation, allocation and recovery
 
-Do not generalise V3 formatting and append to other disk versions. Sparse writes remain rejected; general crash recovery and physical boot are separate qualifications. For destructive operations, require the applicable exclusive writable host, durability contract and format-specific validation. Never silently substitute a kernel or FUSE driver or treat a rejected or unavailable operation as success. Preserve original disk-format semantics; relocation and recovery are separate from ordinary file I/O.
+V1/V2 use 14- or 30-byte names and V3 uses 60-byte names. Native sparse writes, truncation, rename replacement, links, metadata, special nodes, inode-based handles and directory operations are implemented. Repair reconstructs reachable ownership and link counts and reconnects disconnected valid subtrees. Ambiguous crosslinks and cycles are refused rather than destructively guessed. Native ordered relocation on foreign media preserves the original boot area; the pre-existing private redo record is used only on provider-formatted V3 media that already declare it. For destructive operations, require the applicable exclusive writable host, durability contract and format-specific validation. Never silently substitute a kernel or FUSE driver or treat a rejected or unavailable operation as success. Preserve original disk-format semantics; relocation and recovery are separate from ordinary file I/O.
 
 ## 5. Build, installation and release
 
@@ -36,3 +36,7 @@ The target installation is `/System/Filesystems/MINIX.so` and `/System/Resources
 The original-format reference and historical migration notes describe different evidence from the current production provider. When descriptions disagree, the current exported descriptor, implementation, executable tests and exact-revision release evidence take precedence.
 
 The [engineering reference](docs/Minix-TECHNICAL-REFERENCE.md) adds field-level original-format guidance. The PDF and editable reference contain one integrated manual.
+
+## Implementation completion
+
+**Implementation complete — testing pending**, against the canonical Linux Minix V1/V2/V3 format profiles represented by this repository. All five native signatures, 1 KiB legacy geometry and supported V3 block sizes are implemented. The canonical Linux reader explicitly rejects nonzero zone shifts, so that unsupported historical geometry does not extend the present scope. Minix has no native ACL, volume label, snapshots, general journal or unrelated extended attributes. Firmware exposes the shared read engine; physical BOOT and independent original-media qualification remain separate. No new release is asserted here.
