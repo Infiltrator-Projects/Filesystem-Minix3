@@ -64,53 +64,6 @@ static int host_read(void *context,uint64_t position,void *data,uint32_t n)
     return rc==IFS_FS_OK?0:-1;
 }
 #if !defined(IFS_MINIX_FIRMWARE_BUILD)
-/* The existing Minix overwrite engine can request byte-granular writes.
- * V2's only authorised device writes are complete logical sectors, so
- * preserve every neighbouring byte with a bounded read/modify/write.
- * This does NOT claim crash rollback after a failed host write. */
-static int host_write(void *context,uint64_t position,
-                      const void *buffer,uint32_t length)
-{
-    const IfsFsHostRuntimeV2 *h=context;
-    const unsigned char *source=buffer;
-    const uint32_t sector=h ? h->logical_sector_bytes : 0u;
-    uint8_t *scratch=NULL;
-    uint32_t n,skip;
-    int result=-1;
-    if(!host_ok(h) || !h->write_at || !h->flush ||
-       (h->capabilities & IFS_FS_HOST_READ_ONLY) ||
-       !(h->capabilities & IFS_FS_HOST_EXCLUSIVE) ||
-       !(h->capabilities & IFS_FS_HOST_DURABLE) ||
-       (!source && length) || position>h->volume_bytes ||
-       length>h->volume_bytes-position)
-        return -1;
-    if(!length)return 0;
-    scratch=h->allocate(h->context,sector);
-    if(!scratch)return -1;
-    while(length) {
-        uint64_t base=position-position%sector;
-        skip=(uint32_t)(position%sector);
-        n=sector-skip;
-        if(n>length)n=length;
-        if(base>h->volume_bytes || sector>h->volume_bytes-base)
-            goto done;
-        if(skip || n!=sector) {
-            if(h->read_at(h->context,base,scratch,sector)!=0)
-                goto done;
-            memcpy(scratch+skip,source,n);
-        } else
-            memcpy(scratch,source,sector);
-        if(h->write_at(h->context,base,scratch,sector)!=0)
-            goto done;
-        position+=n;
-        source+=n;
-        length-=n;
-    }
-    result=0;
-done:
-    h->release(h->context,scratch);
-    return result;
-}
 #endif /* !IFS_MINIX_FIRMWARE_BUILD */
 
 static int host_flush(void *context)
@@ -476,17 +429,16 @@ static int guarded_read_file(void *volume,const char *path,uint64_t at,
  * poisons the mounted writer. This is not a power-loss journal. Allocation
  * deliberately continues at the next free zone, so interleaved appends
  * create genuine noncontiguous extents without manufacturing fake maps. */
-enum { MUT_PATCH_LIMIT=192, MUT_APPEND_LIMIT=65536 };
-typedef struct {
+typedef struct MutPatch {
     uint32_t block;
     uint8_t *before,*after;
     int dirty;
+    struct MutPatch *prev,*next;
 } MutPatch;
 typedef struct {
-    MutPatch patch[MUT_PATCH_LIMIT];
-    unsigned count;
+    MutPatch *head,*tail;
     uint32_t hint;
-    uint32_t allocated;
+    uint64_t allocated,freed;
 } Mutation;
 static uint32_t mut_get32(const uint8_t *p)
 {
@@ -506,50 +458,48 @@ static int mut_allowed(void *volume)
        !(session.host.capabilities&IFS_FS_HOST_DURABLE))return IFS_FS_ACCESS;
     if(session.write_fault || session.reloc_state==2)return IFS_FS_IO_ERROR;
     if(session.reloc_plan)return IFS_FS_BUSY;
-    if(session.media.version!=3u)return IFS_FS_UNSUPPORTED;
     return IFS_FS_OK;
 }
 static void mut_release(Mutation *t)
 {
-    for(unsigned i=0;i<t->count;++i)
-        session.host.release(session.host.context,t->patch[i].before);
+    while(t->head){MutPatch *p=t->head;t->head=p->next;
+        session.host.release(session.host.context,p);}
 }
 static int mut_patch(Mutation *t,uint32_t block,MutPatch **out)
 {
     if(block>=session.media.zone_count)return IFS_FS_CORRUPT;
-    for(unsigned i=0;i<t->count;++i)
-        if(t->patch[i].block==block){*out=&t->patch[i];return IFS_FS_OK;}
-    if(t->count>=MUT_PATCH_LIMIT)return IFS_FS_NO_MEMORY;
+    for(MutPatch *p=t->head;p;p=p->next)
+        if(p->block==block){*out=p;return IFS_FS_OK;}
     const uint32_t bs=mut_blocksize();
-    uint8_t *mem=session.host.allocate(session.host.context,2u*bs);
-    if(!mem)return IFS_FS_NO_MEMORY;
+    MutPatch *p=session.host.allocate(session.host.context,sizeof(*p)+2u*bs);
+    if(!p)return IFS_FS_NO_MEMORY;
+    uint8_t *mem=(uint8_t*)(p+1);
     int rc=ifs_fs_host_read_bytes_v2(&session.host,(uint64_t)block*bs,mem,bs);
-    if(rc!=IFS_FS_OK){session.host.release(session.host.context,mem);return rc;}
+    if(rc!=IFS_FS_OK){session.host.release(session.host.context,p);return rc;}
     memcpy(mem+bs,mem,bs);
-    MutPatch *p=&t->patch[t->count++];
-    *p=(MutPatch){.block=block,.before=mem,.after=mem+bs};
-    *out=p;return IFS_FS_OK;
+    *p=(MutPatch){.block=block,.before=mem,.after=mem+bs,.prev=t->tail};
+    if(t->tail)t->tail->next=p;else t->head=p;
+    t->tail=p;*out=p;return IFS_FS_OK;
 }
 static int mut_commit(Mutation *t)
 {
     const IfsFsHostRuntimeV2 *h=&session.host;
     const uint32_t bs=mut_blocksize();
-    unsigned attempted=0;
+    MutPatch *attempted=NULL;
     int rc=IFS_FS_OK;
-    if(t->allocated>session.verified_free_zones)return IFS_FS_CORRUPT;
-    for(unsigned i=0;i<t->count;++i) {
-        if(!t->patch[i].dirty)continue;
+    if(t->allocated>session.verified_free_zones+t->freed)return IFS_FS_CORRUPT;
+    for(MutPatch *p=t->head;p;p=p->next) {
+        if(!p->dirty)continue;
         if(h->cancelled && h->cancelled(h->context)){rc=IFS_FS_BUSY;break;}
-        attempted=i+1u;
-        rc=ifs_fs_host_write_bytes_v2(h,(uint64_t)t->patch[i].block*bs,
-                                      t->patch[i].after,bs);
+        attempted=p;
+        rc=ifs_fs_host_write_bytes_v2(h,(uint64_t)p->block*bs,p->after,bs);
         if(rc!=IFS_FS_OK)break;
     }
     if(rc==IFS_FS_OK && h->flush(h->context)!=0)rc=IFS_FS_IO_ERROR;
     if(rc!=IFS_FS_OK) {
         int failed=0;
         while(attempted) {
-            MutPatch *p=&t->patch[--attempted];
+            MutPatch *p=attempted;attempted=p->prev;
             if(p->dirty && ifs_fs_host_write_bytes_v2(h,(uint64_t)p->block*bs,
                                       p->before,bs)!=IFS_FS_OK)failed=1;
         }
@@ -557,7 +507,7 @@ static int mut_commit(Mutation *t)
         if(failed)session.write_fault=1;
         return rc;
     }
-    session.verified_free_zones-=t->allocated;
+    session.verified_free_zones=session.verified_free_zones+t->freed-t->allocated;
     session.allocation_hint=t->hint;
     return IFS_FS_OK;
 }
@@ -576,7 +526,8 @@ static int mut_bit(Mutation *t,int zone,uint32_t bit,int set,int *allocated)
     uint32_t local=bit%bits;
     uint8_t mask=(uint8_t)(1u<<(local%8u));
     *allocated=(p->after[local/8u]&mask)!=0u;
-    if(set && !*allocated){p->after[local/8u]|=mask;p->dirty=1;}
+    if(set>0 && !*allocated){p->after[local/8u]|=mask;p->dirty=1;}
+    if(set<0 && *allocated){p->after[local/8u]&=(uint8_t)~mask;p->dirty=1;}
     return IFS_FS_OK;
 }
 static int mut_alloc(Mutation *t,int zone,uint32_t *out)
@@ -596,7 +547,7 @@ static int mut_alloc(Mutation *t,int zone,uint32_t *out)
         if(!used) {
             *out=n;
             if(zone) {
-                if(t->allocated>=session.verified_free_zones)return IFS_FS_CORRUPT;
+                if(t->allocated>=session.verified_free_zones+t->freed)return IFS_FS_CORRUPT;
                 ++t->allocated;
                 t->hint=n==hi?lo:n+1u;
                 MutPatch *p;
@@ -614,32 +565,46 @@ static int mut_inode(Mutation *t,uint32_t number,MutPatch **p,uint8_t **raw)
 {
     const IfsMinixVolume *v=&session.media;
     if(!number || number>v->inode_count)return IFS_FS_CORRUPT;
-    uint64_t at=(uint64_t)(number-1u)*64u;
+    uint64_t at=(uint64_t)(number-1u)*v->inode_bytes;
     int rc=mut_patch(t,v->inode_table_block+(uint32_t)(at/v->block_bytes),p);
     if(rc==IFS_FS_OK)*raw=(*p)->after+at%v->block_bytes;
     return rc;
 }
+/* All legacy versions use the same allocation bit numbering, but V1
+ * has 16-bit pointers and a distinct 32-byte inode layout. Never
+ * interpret its ownership or timestamp bytes as V2/V3 zone pointers. */
+static uint32_t mut_get16(const uint8_t *p){return (uint32_t)p[0]|((uint32_t)p[1]<<8);}
+static uint32_t mut_width(void){return session.media.pointer_bytes;}
+static uint32_t mut_ptr(const uint8_t *p){return mut_width()==2u?mut_get16(p):mut_get32(p);}
+static void mut_setptr(uint8_t *p,uint32_t n){if(mut_width()==2u)mut_put16(p,n);else mut_put32(p,n);}
+static uint8_t *mut_rootptr(uint8_t *raw,unsigned i)
+{return raw+(session.media.version==1u?14u:24u)+mut_width()*i;}
+static unsigned mut_links(const uint8_t *raw){return session.media.version==1u?raw[13]:mut_get16(raw+2);}
+static void mut_setlinks(uint8_t *raw,unsigned n){if(session.media.version==1u)raw[13]=(uint8_t)n;else mut_put16(raw+2,n);}
+static unsigned mut_linkmax(void){return session.media.version==1u?250u:65530u;}
+static uint32_t mut_size(const uint8_t *raw){return mut_get32(raw+(session.media.version==1u?4u:8u));}
+static void mut_setsize(uint8_t *raw,uint32_t n){mut_put32(raw+(session.media.version==1u?4u:8u),n);}
 static int mut_zone(Mutation *t,uint8_t *inode,uint64_t logical,
                     int allocate,uint32_t *out)
 {
-    const uint64_t n=mut_blocksize()/4u;
+    const uint64_t n=mut_blocksize()/mut_width();
     unsigned levels=0;uint64_t indexes[3]={0};unsigned slot;
     if(logical<7u)slot=(unsigned)logical;
     else if((logical-=7u)<n){slot=7u;levels=1u;indexes[0]=logical;}
     else if((logical-=n)<n*n){slot=8u;levels=2u;indexes[0]=logical/n;indexes[1]=logical%n;}
-    else if((logical-=n*n)<n*n*n) {
+    else if(session.media.version!=1u && (logical-=n*n)<n*n*n) {
         slot=9u;levels=3u;indexes[0]=logical/(n*n);
         indexes[1]=(logical/n)%n;indexes[2]=logical%n;
     } else return IFS_FS_NO_SPACE;
-    uint8_t *ptr=inode+24u+4u*slot;
+    uint8_t *ptr=mut_rootptr(inode,slot);
     MutPatch *owner=NULL;
     for(unsigned level=0;;++level) {
-        uint32_t value=mut_get32(ptr);
+        uint32_t value=mut_ptr(ptr);
         if(!value) {
             if(!allocate){*out=0;return IFS_FS_OK;}
             int rc=mut_alloc(t,1,&value);
             if(rc!=IFS_FS_OK)return rc;
-            mut_put32(ptr,value);
+            mut_setptr(ptr,value);
             if(owner)owner->dirty=1;
         } else {
             if(value<session.media.first_data_zone || value>=session.media.zone_count)
@@ -652,154 +617,343 @@ static int mut_zone(Mutation *t,uint8_t *inode,uint64_t logical,
         if(level==levels){*out=value;return IFS_FS_OK;}
         int rc=mut_patch(t,value,&owner);
         if(rc!=IFS_FS_OK)return rc;
-        ptr=owner->after+4u*indexes[level];
+        ptr=owner->after+mut_width()*indexes[level];
     }
 }
 static void mut_time(uint8_t *raw)
 {
-    uint64_t now=session.host.realtime_ns?
-        session.host.realtime_ns(session.host.context)/UINT64_C(1000000000):0;
+    if(!session.host.realtime_ns)return;
+    uint64_t now=session.host.realtime_ns(session.host.context)/UINT64_C(1000000000);
     if(now>UINT32_MAX)now=UINT32_MAX;
-    mut_put32(raw+16u,(uint32_t)now);
-    mut_put32(raw+20u,(uint32_t)now);
+    if(session.media.version==1u)mut_put32(raw+8,(uint32_t)now);
+    else{mut_put32(raw+16,(uint32_t)now);mut_put32(raw+20,(uint32_t)now);}
 }
-/* Append into ordinary existing directories, including growing the
- * directory beyond its first zone. Directory records and inode bitmap
- * changes become visible only after the complete staged operation. */
-static int create_file(void *volume,const char *path,uint32_t type)
+static Mutation *mut_begin(void)
 {
-    int rc=mut_allowed(volume);
-    if(rc!=IFS_FS_OK)return rc;
-    if(type!=IFS_FS_ENTRY_FILE)return IFS_FS_UNSUPPORTED;
-    if(!path || *path!='/' || !path[1])return IFS_FS_INVALID;
-    size_t len=strnlen(path,4096u);
-    if(len>=4096u)return IFS_FS_INVALID;
-    const char *name=strrchr(path,'/')+1;
-    size_t count=strlen(name);
-    if(!count || count>session.media.name_bytes ||
-       !strcmp(name,".") || !strcmp(name,".."))return IFS_FS_INVALID;
-    char parent[4096];
-    size_t prefix=(size_t)(name-path)-1u;
-    if(!prefix){parent[0]='/';parent[1]=0;}
-    else {memcpy(parent,path,prefix);parent[prefix]=0;}
-    IfsMinixInode dir;
-    last_read_error=IFS_FS_OK;
-    rc=resolve(parent,&dir,NULL,NULL);
-    if(rc!=IFS_FS_OK)return rc;
-    if((dir.mode&0xf000u)!=IFS_MINIX_MODE_DIRECTORY || dir.size_bytes%64u)
-        return IFS_FS_INVALID;
-    IfsMinixDirent existing;
-    int found=native()->lookup(&session.media,&dir,name,(uint32_t)count,&existing);
-    if(found==0)return IFS_FS_EXISTS;
-    if(found!=1)return last_read_error!=IFS_FS_OK?last_read_error:IFS_FS_CORRUPT;
     Mutation *t=session.host.allocate(session.host.context,sizeof(*t));
-    if(!t)return IFS_FS_NO_MEMORY;
-    memset(t,0,sizeof(*t));t->hint=session.allocation_hint;
-    MutPatch *dp,*fp,*data;
-    uint8_t *d,*f;
-    uint32_t ino,zone;uint64_t at=dir.size_bytes;
-    uint8_t record[64];
-    for(uint64_t i=0;i<dir.size_bytes;i+=64u) {
-        if(native()->read(&session.media,&dir,i,record,sizeof(record))!=0) {
-            rc=last_read_error!=IFS_FS_OK?last_read_error:IFS_FS_CORRUPT;goto done;
-        }
-        if(!mut_get32(record)){at=i;break;}
-    }
-    if(at>session.media.max_file_bytes-64u){rc=IFS_FS_NO_SPACE;goto done;}
-    rc=mut_alloc(t,0,&ino);if(rc!=IFS_FS_OK)goto done;
-    rc=mut_inode(t,ino,&fp,&f);if(rc!=IFS_FS_OK)goto done;
-    memset(f,0,64);mut_put16(f,0100644u);mut_put16(f+2,1u);
-    mut_time(f);memcpy(f+12,f+16,4);fp->dirty=1;
-    rc=mut_inode(t,dir.inode_number,&dp,&d);if(rc!=IFS_FS_OK)goto done;
-    rc=mut_zone(t,d,at/mut_blocksize(),1,&zone);if(rc!=IFS_FS_OK)goto done;
-    rc=mut_patch(t,zone,&data);if(rc!=IFS_FS_OK)goto done;
-    uint8_t *entry=data->after+at%mut_blocksize();
-    memset(entry,0,64);mut_put32(entry,ino);memcpy(entry+4,name,count);
-    data->dirty=1;
-    if(at==dir.size_bytes)mut_put32(d+8,(uint32_t)(at+64u));
-    mut_time(d);dp->dirty=1;
-    rc=mut_commit(t);
-done:
+    if(t){memset(t,0,sizeof(*t));t->hint=session.allocation_hint;}
+    return t;
+}
+static int mut_finish(Mutation *t,int rc)
+{
+    if(rc==IFS_FS_OK)rc=mut_commit(t);
     mut_release(t);session.host.release(session.host.context,t);return rc;
+}
+static int mut_free_zone(Mutation *t,uint32_t z)
+{
+    if(z<session.media.first_data_zone||z>=session.media.zone_count)return IFS_FS_CORRUPT;
+    int used=0,rc=mut_bit(t,1,z-session.media.first_data_zone+1u,-1,&used);
+    if(rc)return rc;
+    if(!used)return IFS_FS_CORRUPT;
+    ++t->freed;return IFS_FS_OK;
+}
+/* Prune direct and indirect trees by logical range, without allocating
+ * holes or iterating over the logical size of a sparse file. Clearing the
+ * bitmap twice is rejected; staged metadata is discarded on any failure. */
+static int mut_prune(Mutation *t,uint8_t *ptr,unsigned level,uint64_t keep)
+{
+    uint32_t z=mut_ptr(ptr);
+    if(!z)return IFS_FS_OK;
+    const uint32_t n=mut_blocksize()/mut_width();
+    if(!level){
+        if(keep)return IFS_FS_OK;
+        int rc=mut_free_zone(t,z);if(!rc)mut_setptr(ptr,0);return rc;
+    }
+    uint64_t span=1u;for(unsigned i=1;i<level;++i)span*=n;
+    if(keep>=span*n)return IFS_FS_OK;
+    if(z<session.media.first_data_zone||z>=session.media.zone_count)return IFS_FS_CORRUPT;
+    int used=0,rc=mut_bit(t,1,z-session.media.first_data_zone+1u,0,&used);
+    if(rc||!used)return rc?rc:IFS_FS_CORRUPT;
+    MutPatch *p;rc=mut_patch(t,z,&p);if(rc)return rc;
+    int nonempty=0;
+    for(uint32_t i=0;i<n;++i){
+        uint8_t *q=p->after+i*mut_width();uint32_t before=mut_ptr(q);
+        uint64_t start=(uint64_t)i*span,remaining=keep>start?keep-start:0;
+        if(remaining>span)remaining=span;
+        rc=mut_prune(t,q,level-1,remaining);if(rc)return rc;
+        if(mut_ptr(q)!=before)p->dirty=1;
+        if(mut_ptr(q))nonempty=1;
+    }
+    if(!nonempty){rc=mut_free_zone(t,z);if(!rc)mut_setptr(ptr,0);}
+    return rc;
+}
+static int mut_zero_tail(Mutation *t,uint8_t *raw,uint64_t size)
+{
+    uint32_t bs=mut_blocksize(),within=(uint32_t)(size%bs),zone;
+    if(!within)return IFS_FS_OK;
+    int rc=mut_zone(t,raw,size/bs,0,&zone);if(rc||!zone)return rc;
+    MutPatch *p;rc=mut_patch(t,zone,&p);if(rc)return rc;
+    memset(p->after+within,0,bs-within);p->dirty=1;return IFS_FS_OK;
+}
+static int mut_resize(Mutation *t,uint8_t *raw,uint64_t size)
+{
+    uint64_t old=mut_size(raw),bs=mut_blocksize();
+    if(size>session.media.max_file_bytes||size>UINT32_MAX)return IFS_FS_NO_SPACE;
+    int rc=IFS_FS_OK;
+    if(size<old){
+        uint64_t keep=(size+bs-1u)/bs,span=1;
+        unsigned slots=session.media.version==1u?9u:10u;
+        for(unsigned i=0;i<slots;++i){
+            unsigned level=i<7u?0u:i-6u;
+            if(level)span*=bs/mut_width();
+            uint64_t remain=keep<span?keep:span;
+            rc=mut_prune(t,mut_rootptr(raw,i),level,remain);if(rc)return rc;
+            keep-=remain;
+        }
+        rc=mut_zero_tail(t,raw,size);
+    }else if(size>old)rc=mut_zero_tail(t,raw,old);
+    if(!rc)mut_setsize(raw,(uint32_t)size);
+    return rc;
+}
+static int mut_write(Mutation *t,uint8_t *raw,uint64_t at,const void *data,uint32_t bytes)
+{
+    const uint8_t *source=data;
+    uint32_t bs=mut_blocksize();
+    if(at>session.media.max_file_bytes||bytes>session.media.max_file_bytes-at)return IFS_FS_NO_SPACE;
+    uint64_t end=at+bytes;
+    if(end>mut_size(raw)){int rc=mut_resize(t,raw,end);if(rc)return rc;}
+    while(bytes){
+        uint32_t z,within=(uint32_t)(at%bs),take=bs-within;
+        if(take>bytes)take=bytes;
+        int rc=mut_zone(t,raw,at/bs,1,&z);if(rc)return rc;
+        MutPatch *p;rc=mut_patch(t,z,&p);if(rc)return rc;
+        memcpy(p->after+within,source,take);p->dirty=1;
+        at+=take;source+=take;bytes-=take;
+    }
+    return IFS_FS_OK;
+}
+static unsigned mut_dirprefix(void){return session.media.version==3u?4u:2u;}
+static uint32_t mut_dirid(const uint8_t *raw){return mut_dirprefix()==4u?mut_get32(raw):mut_get16(raw);}
+static int mut_parent(const char *path,IfsMinixInode *dir,const char **name)
+{
+    if(!path||path[0]!='/'||!path[1]||strnlen(path,4096u)>=4096u)return IFS_FS_INVALID;
+    *name=strrchr(path,'/')+1;size_t count=strlen(*name);
+    if(!count||count>session.media.name_bytes||!strcmp(*name,".")||!strcmp(*name,".."))return IFS_FS_INVALID;
+    char parent[4096];size_t prefix=(size_t)(*name-path)-1u;
+    if(!prefix){parent[0]='/';parent[1]=0;}
+    else{memcpy(parent,path,prefix);parent[prefix]=0;}
+    last_read_error=IFS_FS_OK;
+    int rc=resolve(parent,dir,NULL,NULL);if(rc)return rc;
+    return (dir->mode&0xf000u)==IFS_MINIX_MODE_DIRECTORY?IFS_FS_OK:IFS_FS_NOT_FOUND;
+}
+/* Use exact native directory records, preserving the short-name variants.
+ * The first vacant slot is retained for insertion but an existing name
+ * always takes precedence, even if a free slot precedes it. */
+static int mut_slot(const IfsMinixInode *dir,const char *name,uint64_t *at,uint32_t *id)
+{
+    unsigned width=session.media.directory_bytes,prefix=mut_dirprefix();
+    if(dir->size_bytes%width)return IFS_FS_CORRUPT;
+    *id=0;*at=dir->size_bytes;
+    size_t count=strlen(name);
+    uint8_t rec[64];
+    for(uint64_t off=0;off<dir->size_bytes;off+=width){
+        if(native()->read(&session.media,dir,off,rec,width))
+            return last_read_error!=IFS_FS_OK?last_read_error:IFS_FS_CORRUPT;
+        uint32_t n=mut_dirid(rec);
+        if(n>session.media.inode_count)return IFS_FS_CORRUPT;
+        if(!n){if(*at==dir->size_bytes)*at=off;continue;}
+        if(!memcmp(rec+prefix,name,count)&&(count==session.media.name_bytes||!rec[prefix+count])){
+            *at=off;*id=n;return IFS_FS_OK;
+        }
+    }
+    return IFS_FS_OK;
+}
+static int mut_dent(Mutation *t,uint8_t *dir,uint64_t at,uint32_t id,const char *name)
+{
+    uint8_t rec[64]={0};unsigned prefix=mut_dirprefix();
+    if(id){if(!name)return IFS_FS_INVALID;
+        size_t len=strlen(name);if(!len||len>session.media.name_bytes)return IFS_FS_INVALID;
+        if(prefix==4)mut_put32(rec,id);else mut_put16(rec,id);
+        memcpy(rec+prefix,name,len);}
+    return mut_write(t,dir,at,rec,session.media.directory_bytes);
+}
+static int mut_fetch(uint32_t id,IfsMinixInode *node)
+{return native()->inode(&session.media,id,node)?(last_read_error!=IFS_FS_OK?last_read_error:IFS_FS_CORRUPT):IFS_FS_OK;}
+static int mut_empty(const IfsMinixInode *dir)
+{
+    uint64_t at;uint32_t id;
+    int rc=mut_slot(dir,".",&at,&id);if(rc)return rc;
+    if(id!=dir->inode_number||at!=0)return IFS_FS_CORRUPT;
+    rc=mut_slot(dir,"..",&at,&id);if(rc)return rc;
+    if(!id||at!=session.media.directory_bytes)return IFS_FS_CORRUPT;
+    for(uint32_t i=0;;++i){
+        IfsMinixDirent e;int result=native()->entry(&session.media,dir,i,&e);
+        if(result==1)return IFS_FS_OK;
+        if(result)return last_read_error!=IFS_FS_OK?last_read_error:IFS_FS_CORRUPT;
+        if(strcmp(e.name,".")&&strcmp(e.name,".."))return IFS_FS_ACCESS;
+    }
+}
+static int mut_drop(Mutation *t,IfsMinixInode *node,uint8_t *parent)
+{
+    MutPatch *p;uint8_t *raw;int rc=mut_inode(t,node->inode_number,&p,&raw);if(rc)return rc;
+    unsigned links=mut_links(raw);int directory=(node->mode&0xf000u)==IFS_MINIX_MODE_DIRECTORY;
+    if(!links||(directory&&links!=2u))return IFS_FS_CORRUPT;
+    if(directory||links==1u){
+        unsigned type=node->mode&0xf000u;
+        if(type==IFS_MINIX_MODE_DIRECTORY||type==IFS_MINIX_MODE_REGULAR||type==IFS_MINIX_MODE_SYMLINK){
+            rc=mut_resize(t,raw,0);if(rc)return rc;
+        }
+        int used=0;rc=mut_bit(t,0,node->inode_number,-1,&used);if(rc||!used)return rc?rc:IFS_FS_CORRUPT;
+        memset(raw,0,session.media.inode_bytes);
+        if(directory){unsigned n=mut_links(parent);if(n<=2)return IFS_FS_CORRUPT;mut_setlinks(parent,n-1);}
+    }else{mut_setlinks(raw,links-1u);mut_time(raw);}
+    p->dirty=1;return IFS_FS_OK;
+}
+static int create_node(void *volume,const char *path,uint32_t type,const char *target)
+{
+    int rc=mut_allowed(volume);if(rc)return rc;
+    if(type!=IFS_FS_ENTRY_FILE&&type!=IFS_FS_ENTRY_DIRECTORY&&type!=IFS_FS_ENTRY_LINK)return IFS_FS_UNSUPPORTED;
+    size_t targetlen=0;
+    if(type==IFS_FS_ENTRY_LINK){if(!target)return IFS_FS_INVALID;targetlen=strnlen(target,mut_blocksize());
+        if(!targetlen||targetlen>=mut_blocksize())return IFS_FS_INVALID;}
+    IfsMinixInode dir;const char *name;uint64_t at;uint32_t id,ino;
+    rc=mut_parent(path,&dir,&name);if(rc)return rc;
+    rc=mut_slot(&dir,name,&at,&id);if(rc)return rc;if(id)return IFS_FS_EXISTS;
+    Mutation *t=mut_begin();if(!t)return IFS_FS_NO_MEMORY;
+    MutPatch *dp,*fp;uint8_t *d,*f;
+    rc=mut_alloc(t,0,&ino);if(rc)goto done;
+    rc=mut_inode(t,ino,&fp,&f);if(rc)goto done;
+    rc=mut_inode(t,dir.inode_number,&dp,&d);if(rc)goto done;
+    memset(f,0,session.media.inode_bytes);
+    mut_put16(f,type==IFS_FS_ENTRY_FILE?0100644u:type==IFS_FS_ENTRY_DIRECTORY?0040755u:0120777u);
+    mut_setlinks(f,type==IFS_FS_ENTRY_DIRECTORY?2:1);
+    if(session.media.version==1u){mut_put16(f+2,dir.uid);f[12]=(uint8_t)dir.gid;}
+    else{mut_put16(f+4,dir.uid);mut_put16(f+6,dir.gid);}
+    mut_time(f);if(session.media.version!=1u)memcpy(f+12,f+16,4);fp->dirty=1;
+    if(type==IFS_FS_ENTRY_DIRECTORY){
+        unsigned n=mut_links(d);if(n>=mut_linkmax()){rc=IFS_FS_NO_SPACE;goto done;}
+        mut_setlinks(d,n+1);
+        rc=mut_dent(t,f,0,ino,".");if(!rc)rc=mut_dent(t,f,session.media.directory_bytes,dir.inode_number,"..");
+    }else if(type==IFS_FS_ENTRY_LINK)rc=mut_write(t,f,0,target,(uint32_t)targetlen);
+    if(!rc)rc=mut_dent(t,d,at,ino,name);
+    if(!rc){mut_time(d);dp->dirty=1;}
+done:return mut_finish(t,rc);
 }
 static int guarded_create_file(void *volume,const char *path,uint32_t type)
 {
     if(!v2_enter_operation())return IFS_FS_BUSY;
-    return v2_leave_operation(create_file(volume,path,type));
+    return v2_leave_operation(type==IFS_FS_ENTRY_LINK?IFS_FS_UNSUPPORTED:create_node(volume,path,type,NULL));
 }
-/* Extend a V3 regular file without holes. Direct, single, double and
- * triple indirect pointers are allocated through the same bitmap.
- * All bytes beyond the previous end of the file are zeroed before
- * publication. Larger requests may be split by the caller. */
-static int grow_file(void *volume,const IfsMinixInode *inode,uint64_t at,
-                     const void *data,uint32_t length)
+static int write_file(void *volume,const char *path,uint64_t at,const void *data,uint32_t length)
 {
-    int rc=mut_allowed(volume);
-    if(rc!=IFS_FS_OK)return rc;
-    if(at>inode->size_bytes || length>MUT_APPEND_LIMIT ||
-       at>session.media.max_file_bytes ||
-       length>session.media.max_file_bytes-at)return IFS_FS_UNSUPPORTED;
-    Mutation *t=session.host.allocate(session.host.context,sizeof(*t));
-    if(!t)return IFS_FS_NO_MEMORY;
-    memset(t,0,sizeof(*t));t->hint=session.allocation_hint;
-    MutPatch *ip;uint8_t *raw;
-    rc=mut_inode(t,inode->inode_number,&ip,&raw);
-    if(rc!=IFS_FS_OK)goto done;
-    const uint8_t *source=data;
-    const uint64_t end=at+length;
-    uint32_t bs=mut_blocksize();
-    while(length) {
-        uint32_t zone=0,within=(uint32_t)(at%bs),take=bs-within;
-        if(take>length)take=length;
-        rc=mut_zone(t,raw,at/bs,1,&zone);if(rc!=IFS_FS_OK)goto done;
-        MutPatch *p;rc=mut_patch(t,zone,&p);if(rc!=IFS_FS_OK)goto done;
-        if(at<inode->size_bytes && inode->size_bytes-at<take &&
-           within+(inode->size_bytes-at)<bs)
-            memset(p->after+within+(inode->size_bytes-at),0,
-                   bs-within-(size_t)(inode->size_bytes-at));
-        else if(at==inode->size_bytes && within)
-            memset(p->after+within,0,bs-within);
-        memcpy(p->after+within,source,take);p->dirty=1;
-        at+=take;source+=take;length-=take;
+    int rc=mut_allowed(volume);if(rc)return rc;
+    if(!data&&length)return IFS_FS_INVALID;
+    IfsMinixInode inode;last_read_error=IFS_FS_OK;
+    rc=resolve(path,&inode,NULL,NULL);if(rc)return rc;
+    if((inode.mode&0xf000u)!=IFS_MINIX_MODE_REGULAR)return IFS_FS_INVALID;
+    if(!length)return IFS_FS_OK;
+    Mutation *t=mut_begin();if(!t)return IFS_FS_NO_MEMORY;
+    MutPatch *p;uint8_t *raw;
+    rc=mut_inode(t,inode.inode_number,&p,&raw);
+    if(!rc)rc=mut_write(t,raw,at,data,length);
+    if(!rc){mut_time(raw);p->dirty=1;}
+    return mut_finish(t,rc);
+}
+static int truncate_file(void *volume,const char *path,uint64_t length)
+{
+    int rc=mut_allowed(volume);if(rc)return rc;
+    IfsMinixInode inode;last_read_error=IFS_FS_OK;
+    rc=resolve(path,&inode,NULL,NULL);if(rc)return rc;
+    if((inode.mode&0xf000u)!=IFS_MINIX_MODE_REGULAR)return IFS_FS_INVALID;
+    Mutation *t=mut_begin();if(!t)return IFS_FS_NO_MEMORY;
+    MutPatch *p;uint8_t *raw;
+    rc=mut_inode(t,inode.inode_number,&p,&raw);
+    if(!rc)rc=mut_resize(t,raw,length);
+    if(!rc){mut_time(raw);p->dirty=1;}
+    return mut_finish(t,rc);
+}
+static int remove_node(void *volume,const char *path)
+{
+    int rc=mut_allowed(volume);if(rc)return rc;
+    IfsMinixInode dir,node;const char *name;uint64_t at;uint32_t id;
+    rc=mut_parent(path,&dir,&name);if(rc)return rc;
+    rc=mut_slot(&dir,name,&at,&id);if(rc)return rc;if(!id)return IFS_FS_NOT_FOUND;
+    rc=mut_fetch(id,&node);if(rc)return rc;
+    if((node.mode&0xf000u)==IFS_MINIX_MODE_DIRECTORY){rc=mut_empty(&node);if(rc)return rc;}
+    Mutation *t=mut_begin();if(!t)return IFS_FS_NO_MEMORY;
+    MutPatch *p;uint8_t *d;
+    rc=mut_inode(t,dir.inode_number,&p,&d);
+    if(!rc)rc=mut_drop(t,&node,d);
+    if(!rc)rc=mut_dent(t,d,at,0,NULL);
+    if(!rc){mut_time(d);p->dirty=1;}
+    return mut_finish(t,rc);
+}
+static int rename_node(void *volume,const char *from,const char *to)
+{
+    int rc=mut_allowed(volume);if(rc)return rc;
+    IfsMinixInode src,dst,node,victim;const char *old,*name;
+    uint64_t a,b;uint32_t id,other;
+    rc=mut_parent(from,&src,&old);if(rc)return rc;
+    rc=mut_parent(to,&dst,&name);if(rc)return rc;
+    rc=mut_slot(&src,old,&a,&id);if(rc)return rc;if(!id)return IFS_FS_NOT_FOUND;
+    rc=mut_slot(&dst,name,&b,&other);if(rc)return rc;
+    if(id==other)return IFS_FS_OK;
+    rc=mut_fetch(id,&node);if(rc)return rc;
+    int directory=(node.mode&0xf000u)==IFS_MINIX_MODE_DIRECTORY,cross=src.inode_number!=dst.inode_number;
+    if(other){
+        rc=mut_fetch(other,&victim);if(rc)return rc;
+        if(directory!=((victim.mode&0xf000u)==IFS_MINIX_MODE_DIRECTORY))return IFS_FS_INVALID;
+        if(directory){rc=mut_empty(&victim);if(rc)return rc;}
     }
-    mut_put32(raw+8,(uint32_t)end);mut_time(raw);ip->dirty=1;
-    rc=mut_commit(t);
-done:
-    mut_release(t);session.host.release(session.host.context,t);return rc;
+    if(directory&&cross){
+        IfsMinixInode p=dst;
+        for(uint32_t n=0;;++n){
+            if(p.inode_number==id)return IFS_FS_INVALID;
+            if(p.inode_number==1u)break;
+            if(n>=session.media.inode_count||(p.mode&0xf000u)!=IFS_MINIX_MODE_DIRECTORY)return IFS_FS_CORRUPT;
+            uint64_t at;uint32_t parent;
+            rc=mut_slot(&p,"..",&at,&parent);if(rc)return rc;
+            if(!parent||at!=session.media.directory_bytes)return IFS_FS_CORRUPT;
+            rc=mut_fetch(parent,&p);if(rc)return rc;
+        }
+    }
+    Mutation *t=mut_begin();if(!t)return IFS_FS_NO_MEMORY;
+    MutPatch *sp,*dp,*np;uint8_t *s,*d,*raw;
+    rc=mut_inode(t,src.inode_number,&sp,&s);if(!rc)rc=mut_inode(t,dst.inode_number,&dp,&d);
+    if(!rc)rc=mut_inode(t,id,&np,&raw);
+    if(!rc&&other)rc=mut_drop(t,&victim,d);
+    if(!rc&&directory&&cross){
+        unsigned sl=mut_links(s),dl=mut_links(d);
+        if(sl<=2||dl<2)rc=IFS_FS_CORRUPT;
+        else if(dl>=mut_linkmax())rc=IFS_FS_NO_SPACE;
+        else{mut_setlinks(s,sl-1);mut_setlinks(d,dl+1);
+            rc=mut_dent(t,raw,session.media.directory_bytes,dst.inode_number,"..");}
+    }
+    if(!rc){
+        if(!other&&!cross)rc=mut_dent(t,s,a,id,name);
+        else{rc=mut_dent(t,d,b,id,name);if(!rc)rc=mut_dent(t,s,a,0,NULL);}
+    }
+    if(!rc){mut_time(s);mut_time(d);mut_time(raw);sp->dirty=dp->dirty=np->dirty=1;}
+    return mut_finish(t,rc);
 }
-
-static int write_file(void *volume,const char *path,uint64_t at,
-                      const void *data,uint32_t length)
+static int guarded_remove(void *v,const char *p)
+{if(!v2_enter_operation())return IFS_FS_BUSY;return v2_leave_operation(remove_node(v,p));}
+static int guarded_rename(void *v,const char *a,const char *b)
+{if(!v2_enter_operation())return IFS_FS_BUSY;return v2_leave_operation(rename_node(v,a,b));}
+static int guarded_truncate(void *v,const char *p,uint64_t n)
+{if(!v2_enter_operation())return IFS_FS_BUSY;return v2_leave_operation(truncate_file(v,p,n));}
+static int guarded_symlink(void *v,const char *p,const char *target)
+{if(!v2_enter_operation())return IFS_FS_BUSY;return v2_leave_operation(create_node(v,p,IFS_FS_ENTRY_LINK,target));}
+static int hardlink_node(void *volume,const char *existing,const char *path)
 {
-    IfsMinixInode inode;
-    IfsMinixWritableIo io={0};
-    int rc;
-    if(!live(volume) || (!data && length))return IFS_FS_INVALID;
-    if((session.host.capabilities & IFS_FS_HOST_READ_ONLY) ||
-       !(session.host.capabilities & IFS_FS_HOST_EXCLUSIVE) ||
-       !(session.host.capabilities & IFS_FS_HOST_DURABLE) ||
-       !session.host.write_at || !session.host.flush)
-        return IFS_FS_ACCESS;
-    /* Read errors belong to the current operation, not the previously
-     * failed request on this mounted volume. */
-    last_read_error=IFS_FS_OK;
-    rc=resolve(path,&inode,NULL,NULL);
-    if(rc)return rc;
-    if((inode.mode&0xf000u)!=IFS_MINIX_MODE_REGULAR)
-        return IFS_FS_INVALID;
-    if(session.write_fault || session.reloc_state==2)return IFS_FS_IO_ERROR;
-    if(session.reloc_plan)return IFS_FS_BUSY;
-    if(at>inode.size_bytes)return IFS_FS_UNSUPPORTED;
-    if(length>inode.size_bytes-at)
-        return grow_file(volume,&inode,at,data,length);
-    io.read=minix_io(&session.host);
-    io.write_at=host_write;
-    io.flush=host_flush;
-    return ifs_minix_native_write_ops()->overwrite_existing(
-        &io,&session.media,&inode,at,data,length)==0?
-        IFS_FS_OK:
-        last_read_error!=IFS_FS_OK?last_read_error:IFS_FS_IO_ERROR;
+    int rc=mut_allowed(volume);if(rc)return rc;
+    IfsMinixInode node,dir;const char *name;uint64_t at;uint32_t id;
+    last_read_error=IFS_FS_OK;rc=resolve(existing,&node,NULL,NULL);if(rc)return rc;
+    if((node.mode&0xf000u)==IFS_MINIX_MODE_DIRECTORY)return IFS_FS_ACCESS;
+    rc=mut_parent(path,&dir,&name);if(rc)return rc;
+    rc=mut_slot(&dir,name,&at,&id);if(rc)return rc;if(id)return IFS_FS_EXISTS;
+    Mutation *t=mut_begin();if(!t)return IFS_FS_NO_MEMORY;
+    MutPatch *p,*dp;uint8_t *raw,*d;
+    rc=mut_inode(t,node.inode_number,&p,&raw);if(!rc)rc=mut_inode(t,dir.inode_number,&dp,&d);
+    if(!rc){unsigned n=mut_links(raw);
+        if(!n)rc=IFS_FS_CORRUPT;
+        else if(n>=mut_linkmax())rc=IFS_FS_NO_SPACE;
+        else{mut_setlinks(raw,n+1);rc=mut_dent(t,d,at,node.inode_number,name);}}
+    if(!rc){mut_time(raw);mut_time(d);p->dirty=dp->dirty=1;}
+    return mut_finish(t,rc);
 }
+static int guarded_hardlink(void *v,const char *a,const char *b)
+{if(!v2_enter_operation())return IFS_FS_BUSY;return v2_leave_operation(hardlink_node(v,a,b));}
 static int guarded_write_file(void *volume,const char *path,uint64_t at,
                       const void *data,uint32_t length)
 {
@@ -974,13 +1128,13 @@ static const IfsFsCoreOpsV2 core={
 #if defined(IFS_MINIX_FIRMWARE_BUILD)
              IFS_FS_CORE_LIST|IFS_FS_CORE_READ},
 #else
-             IFS_FS_CORE_LIST|IFS_FS_CORE_READ|IFS_FS_CORE_WRITE|IFS_FS_CORE_CREATE},
+             IFS_FS_CORE_LIST|IFS_FS_CORE_READ|IFS_FS_CORE_WRITE|IFS_FS_CORE_CREATE|IFS_FS_CORE_REMOVE|IFS_FS_CORE_RENAME|IFS_FS_CORE_TRUNCATE},
 #endif
     .probe=guarded_probe,.mount=guarded_mount_volume,.unmount=guarded_unmount_volume,
     .stat=guarded_stat_path,.directory_entry=guarded_directory_entry,
     .read=guarded_read_file
 #if !defined(IFS_MINIX_FIRMWARE_BUILD)
-    ,.write=guarded_write_file,.create=guarded_create_file
+    ,.write=guarded_write_file,.create=guarded_create_file,.remove=guarded_remove,.rename=guarded_rename,.truncate=guarded_truncate
 #endif
 };
 #if !defined(IFS_MINIX_FIRMWARE_BUILD)
@@ -1144,10 +1298,30 @@ static int metadata_get(void *volume,const char *path,IfsFsMetadataV2 *out)
             .owner=inode.uid,.group=inode.gid};
     return v2_leave_operation(rc);
 }
+static int guarded_readlink(void *volume,const char *path,char *out,uint32_t cap,uint32_t *bytes)
+{
+    if(!bytes||(!out&&cap))return IFS_FS_INVALID;
+    *bytes=0;if(!v2_enter_operation())return IFS_FS_BUSY;
+    if(!live(volume))return v2_leave_operation(IFS_FS_INVALID);
+    IfsMinixInode node;last_read_error=IFS_FS_OK;
+    int rc=resolve(path,&node,NULL,NULL);if(rc)return v2_leave_operation(rc);
+    if((node.mode&0xf000u)!=IFS_MINIX_MODE_SYMLINK)return v2_leave_operation(IFS_FS_INVALID);
+    *bytes=node.size_bytes;
+    if(cap<=node.size_bytes)return v2_leave_operation(IFS_FS_NO_SPACE);
+    if(native()->read(&session.media,&node,0,out,node.size_bytes))return v2_leave_operation(last_read_error!=IFS_FS_OK?last_read_error:IFS_FS_CORRUPT);
+    out[node.size_bytes]=0;return v2_leave_operation(IFS_FS_OK);
+}
 static const IfsFsMetadataOpsV2 metadata_ops={
     .header={IFS_FS_GROUP_ABI_V2,sizeof(metadata_ops),
-             IFS_FS_GROUP_METADATA,0u,IFS_FS_META_GET_MODE},
-    .get=metadata_get
+             IFS_FS_GROUP_METADATA,0u,IFS_FS_META_GET_MODE|IFS_FS_META_READLINK
+#if !defined(IFS_MINIX_FIRMWARE_BUILD)
+        |IFS_FS_META_HARDLINK|IFS_FS_META_SYMLINK
+#endif
+    },
+    .get=metadata_get,.readlink=guarded_readlink
+#if !defined(IFS_MINIX_FIRMWARE_BUILD)
+    ,.symlink=guarded_symlink,.hardlink=guarded_hardlink
+#endif
 };
 
 static const IfsFsGroupHeaderV2 *query_group(
