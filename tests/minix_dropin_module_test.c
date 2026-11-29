@@ -721,7 +721,7 @@ static int test_format(void)
         IfsFsHostRuntimeV2 ro=h;
         ro.capabilities=IFS_FS_HOST_READ_ONLY;ro.write_at=NULL;ro.flush=NULL;
         if(vol->format(&ro,3u,NULL,0u)!=IFS_FS_ACCESS ||
-           vol->format(&h,2u,NULL,0u)!=IFS_FS_UNSUPPORTED ||
+           vol->format(&h,99u,NULL,0u)!=IFS_FS_UNSUPPORTED ||
            vol->format(&h,3u,"unsupported label",0u)!=IFS_FS_UNSUPPORTED ||
            writes || flushes)return fail("format rejected request wrote media");
         if(sector==4096u) {
@@ -734,6 +734,21 @@ static int test_format(void)
             if(vol->format(&h,3u,NULL,0u)!=IFS_FS_UNSUPPORTED || writes)
                 return fail("format accepted undersized geometry");
             continue;
+        }
+        for(uint32_t sel=1u;sel<=5u;++sel){
+            if(sel==3u)continue;
+            uint32_t detected=0u,version=sel>=4u?sel-3u:sel;
+            IfsFsVolumeInfoV2 legacy={.structure_bytes=sizeof legacy};
+            void *legacy_mount=NULL;
+            if(vol->format(&h,sel,NULL,0u)!=IFS_FS_OK ||
+               core->probe(&h,&detected)!=IFS_FS_OK || detected!=version ||
+               core->mount(&h,&legacy_mount,&legacy)!=IFS_FS_OK ||
+               legacy.max_name_bytes!=(sel>=4u?14u:30u) ||
+               core->create(legacy_mount,"/DIR",IFS_FS_ENTRY_DIRECTORY)!=IFS_FS_OK ||
+               core->create(legacy_mount,"/DIR/X",IFS_FS_ENTRY_FILE)!=IFS_FS_OK ||
+               core->write(legacy_mount,"/DIR/X",1025u,"X",1u)!=IFS_FS_OK ||
+               core->unmount(legacy_mount)!=IFS_FS_OK)
+                return fail("native Minix legacy format/mutation");
         }
         if(vol->format(&h,3u,NULL,0u)!=IFS_FS_OK || flushes<3u)
             return fail("V3 format or publication");

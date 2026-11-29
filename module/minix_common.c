@@ -1161,19 +1161,23 @@ static int format_v3(const IfsFsHostRuntimeV2 *h,uint32_t variant,
        !(h->capabilities&IFS_FS_HOST_DURABLE))
         return IFS_FS_ACCESS;
     if(session.active)return IFS_FS_BUSY;
-    /* Minix has no volume label field. Only V3 creation is implemented;
-     * older on-disk variants remain readable. */
-    /* Variant zero selects the native V3 default. A caller-supplied
-     * descriptive label on that default profile is ignored: Minix has no
-     * on-media label field. Explicit variant 3 retains its strict contract. */
-    if((variant!=0u && variant!=3u) || flags ||
-       (variant==3u && label && *label))return IFS_FS_UNSUPPORTED;
-    const uint32_t bs=h->logical_sector_bytes>1024u?
+    /* Zero retains the established V3 default. Explicit selectors
+     * 1/2 are the native 30-byte-name V1/V2 variants; 4/5 select their
+     * original 14-byte directory records. The probe still reports the
+     * disk version, not the formatter selector. No native label exists. */
+    if(variant>5u||flags||(variant&&label&&*label))return IFS_FS_UNSUPPORTED;
+    unsigned version=variant==0u?3u:variant==4u?1u:variant==5u?2u:variant;
+    unsigned short_names=variant==4u||variant==5u;
+    const uint32_t bs=version==3u&&h->logical_sector_bytes>1024u?
                       h->logical_sector_bytes:1024u;
+    const unsigned inode_bytes=version==1u?32u:64u;
+    const unsigned dir_bytes=version==3u?64u:short_names?16u:32u;
+    const unsigned prefix=version==3u?4u:2u;
     if(bs>4096u || h->volume_bytes%bs ||
        h->volume_bytes/bs<64u || h->volume_bytes/bs>UINT32_MAX)
         return IFS_FS_UNSUPPORTED;
     const uint64_t zones=h->volume_bytes/bs;
+    if(version==1u&&zones>UINT16_MAX)return IFS_FS_UNSUPPORTED;
     const uint32_t bits=bs*8u;
     /* Reserve roughly one inode per four zones; cap metadata so the
      * 16-bit first-data-zone field remains representable. */
@@ -1181,7 +1185,7 @@ static int format_v3(const IfsFsHostRuntimeV2 *h,uint32_t variant,
     if(inodes>65520u)inodes=65520u;
     if(inodes<16u)inodes=16u;
     const uint32_t imap=(inodes+1u+bits-1u)/bits;
-    const uint32_t itable=(inodes*64u+bs-1u)/bs;
+    const uint32_t itable=(inodes*inode_bytes+bs-1u)/bs;
     uint64_t zmap=(zones+bits-1u)/bits;
     const uint64_t base=2u+imap+itable;
     /* Find the smallest bitmap covering the data region, including its
@@ -1226,34 +1230,51 @@ static int format_v3(const IfsFsHostRuntimeV2 *h,uint32_t variant,
         memset(block,0,bs);
         if(!i) {
             format_le16(block,0040755u);
-            format_le16(block+2,2u);
-            format_le32(block+8,128u);
-            format_le32(block+24,(uint32_t)first);
+            if(version==1u){
+                block[13]=2u;format_le32(block+4,2u*dir_bytes);
+                format_le16(block+14,(uint32_t)first);
+            }else{
+                format_le16(block+2,2u);format_le32(block+8,2u*dir_bytes);
+                format_le32(block+24,(uint32_t)first);
+            }
+            if(h->realtime_ns){
+                uint64_t now=h->realtime_ns(h->context)/UINT64_C(1000000000);
+                if(now>UINT32_MAX)now=UINT32_MAX;
+                if(version==1u)format_le32(block+8,(uint32_t)now);
+                else for(unsigned at=12;at<=20;at+=4)format_le32(block+at,(uint32_t)now);
+            }
         }
         rc=ifs_fs_host_write_bytes_v2(h,(2u+imap+zmap+i)*bs,block,bs);
         if(rc!=IFS_FS_OK)return rc;
     }
     memset(block,0,bs);
-    format_le32(block,1u);block[4]='.';
-    format_le32(block+64,1u);block[68]='.';block[69]='.';
+    if(version==3u){format_le32(block,1u);format_le32(block+dir_bytes,1u);}
+    else{format_le16(block,1u);format_le16(block+dir_bytes,1u);}
+    block[prefix]='.';block[dir_bytes+prefix]='.';block[dir_bytes+prefix+1]='.';
     rc=ifs_fs_host_write_bytes_v2(h,first*bs,block,bs);
     if(rc!=IFS_FS_OK)return rc;
     if(h->flush(h->context)!=0)return IFS_FS_IO_ERROR;
-    if(h->logical_sector_bytes<=1024u) {
+    if(h->logical_sector_bytes<=1024u&&version==3u) {
         uint8_t journal[MR_JOURNAL_BYTES];
         mr_encode(journal,(uint32_t)zones,bs,NULL);
         rc=ifs_fs_host_write_bytes_v2(h,0u,journal,sizeof journal);
         if(rc!=IFS_FS_OK)return rc;
         if(h->flush(h->context)!=0)return IFS_FS_IO_ERROR;
     }
-    format_le32(super,inodes);
-    format_le16(super+6,imap);
-    format_le16(super+8,(uint32_t)zmap);
-    format_le16(super+10,(uint32_t)first);
-    format_le32(super+16,UINT32_C(0x7fffffff));
-    format_le32(super+20,(uint32_t)zones);
-    format_le16(super+24,0x4d5au);
-    format_le16(super+28,bs);
+    if(version==3u){
+        format_le32(super,inodes);format_le16(super+6,imap);
+        format_le16(super+8,(uint32_t)zmap);format_le16(super+10,(uint32_t)first);
+        format_le32(super+16,UINT32_C(0x7fffffff));format_le32(super+20,(uint32_t)zones);
+        format_le16(super+24,0x4d5au);format_le16(super+28,bs);
+    }else{
+        format_le16(super,inodes);format_le16(super+2,version==1u?(uint32_t)zones:0u);
+        format_le16(super+4,imap);format_le16(super+6,(uint32_t)zmap);
+        format_le16(super+8,(uint32_t)first);
+        format_le32(super+12,version==1u?(7u+512u+512u*512u)*1024u:UINT32_C(0x7fffffff));
+        format_le16(super+16,version==1u?(short_names?0x137fu:0x138fu):(short_names?0x2468u:0x2478u));
+        format_le16(super+18,1u); /* MINIX_VALID_FS */
+        if(version==2u)format_le32(super+20,(uint32_t)zones);
+    }
     rc=ifs_fs_host_write_bytes_v2(h,1024u,super,sizeof(super));
     if(rc!=IFS_FS_OK)return rc;
     if(h->flush(h->context)!=0) {
@@ -1264,7 +1285,7 @@ static int format_v3(const IfsFsHostRuntimeV2 *h,uint32_t variant,
     }
     uint32_t observed=0u;
     rc=probe(h,&observed);
-    return rc!=IFS_FS_OK?rc:observed==3u?IFS_FS_OK:IFS_FS_CORRUPT;
+    return rc!=IFS_FS_OK?rc:observed==version?IFS_FS_OK:IFS_FS_CORRUPT;
 }
 static int guarded_format_v3(const IfsFsHostRuntimeV2 *h,uint32_t variant,
                      const char *label,uint32_t flags)
