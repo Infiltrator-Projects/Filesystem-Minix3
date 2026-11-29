@@ -759,9 +759,26 @@ static int test_format(void)
                legacy.max_name_bytes!=(sel>=4u?14u:30u) ||
                core->create(legacy_mount,"/DIR",IFS_FS_ENTRY_DIRECTORY)!=IFS_FS_OK ||
                core->create(legacy_mount,"/DIR/X",IFS_FS_ENTRY_FILE)!=IFS_FS_OK ||
-               core->write(legacy_mount,"/DIR/X",1025u,"X",1u)!=IFS_FS_OK ||
-               core->unmount(legacy_mount)!=IFS_FS_OK)
+               core->write(legacy_mount,"/DIR/X",1025u,"X",1u)!=IFS_FS_OK)
                 return fail("native Minix legacy format/mutation");
+            {
+                uint64_t errors=99;
+                if(!vol->check||!vol->repair||vol->check(legacy_mount,0,&errors)!=IFS_FS_OK||errors)
+                    return fail("native legacy integrity check");
+                /* Simulate loss of the directory name only, leaving its
+                 * native inode, child and zone ownership intact. */
+                uint32_t first=(uint32_t)disk[BS+8]|(uint32_t)disk[BS+9]<<8;
+                uint32_t stride=sel>=4u?16u:32u;
+                memset(disk+first*BS+2*stride,0,stride);
+                if(vol->check(legacy_mount,0,&errors)!=IFS_FS_OK||!errors ||
+                   vol->repair(legacy_mount,0,&errors)!=IFS_FS_OK||!errors ||
+                   vol->check(legacy_mount,0,&errors)!=IFS_FS_OK||errors)
+                    return fail("native legacy orphan subtree recovery");
+                uint8_t byte=0;
+                if(core->read(legacy_mount,"/lost00000002/X",1025,&byte,1)!=IFS_FS_OK||byte!='X')
+                    return fail("orphan subtree lost data");
+            }
+            if(core->unmount(legacy_mount)!=IFS_FS_OK)return fail("legacy unmount");
         }
         if(vol->format(&h,3u,NULL,0u)!=IFS_FS_OK || flushes<3u)
             return fail("V3 format or publication");

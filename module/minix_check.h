@@ -11,7 +11,8 @@ typedef struct {
 } CheckNode;
 typedef struct {
     uint8_t *imap,*zmap,*seen,*owned;
-    uint32_t *refs,*parent,*queue;
+    uint32_t *refs,*parent,*queue,*incoming;
+    uint8_t *reattach;
     uint32_t count;
     uint64_t errors;
     Mutation *tx;
@@ -160,17 +161,116 @@ static int mc_walk(MinixCheck *c,uint32_t id)
     }
     return IFS_FS_OK;
 }
-/* Repair deliberately refuses an unreachable inode with retained native
- * contents: neither discarding it nor guessing a parent is safe. Empty
- * unreferenced inode slots and stray zone bits are unambiguous. */
+/* Identify detached directory roots before traversal. A named child
+ * directory can have exactly one incoming edge; cycles and duplicate
+ * parents are rejected, not repaired by guessing. */
+static int mc_incoming(MinixCheck *c,uint32_t id,CheckNode *n)
+{
+    const IfsMinixVolume *v=&session.media;
+    uint32_t width=v->directory_bytes,bs=v->block_bytes,prefix=mut_dirprefix();
+    if(n->size<2u*width||n->size%width||n->size>v->max_file_bytes)return IFS_FS_CORRUPT;
+    uint8_t block[4096];
+    for(uint64_t pos=0;pos<n->size;pos+=bs){
+        if(mc_cancel())return IFS_FS_BUSY;
+        uint32_t z;int rc=mc_data(n,pos/bs,&z);if(rc)return rc;
+        rc=ifs_fs_host_read_bytes_v2(&session.host,(uint64_t)z*bs,block,bs);if(rc)return rc;
+        uint32_t used=(uint32_t)((uint64_t)n->size-pos<bs?(uint64_t)n->size-pos:bs);
+        for(uint32_t off=0;off<used;off+=width){
+            if(pos+off<2u*width)continue;
+            uint32_t child=mut_dirid(block+off);if(!child)continue;
+            if(!block[off+prefix])return IFS_FS_CORRUPT;
+            CheckNode other;rc=mc_node(child,&other);if(rc)return rc;
+            if((other.mode&0xf000u)!=0040000u)continue;
+            if(mc_bit(c->seen,child)||c->incoming[child])return IFS_FS_CORRUPT;
+            c->incoming[child]=id;
+        }
+    }
+    return IFS_FS_OK;
+}
+static int mc_attach(MinixCheck *c,uint32_t id)
+{
+    uint32_t start=c->count;
+    int rc=mc_ref(c,id,1);if(rc)return rc;
+    mc_mark(c->reattach,id);++c->errors;
+    for(uint32_t i=start;i<c->count;++i){rc=mc_walk(c,c->queue[i]);if(rc)return rc;}
+    return IFS_FS_OK;
+}
+static int mc_orphans(MinixCheck *c)
+{
+    const IfsMinixVolume *v=&session.media;
+    for(uint32_t id=2;id<=v->inode_count;++id){
+        if(mc_cancel())return IFS_FS_BUSY;
+        if(mc_bit(c->seen,id)||!mc_bit(c->imap,id))continue;
+        CheckNode n;int rc=mc_node(id,&n);if(rc)return rc;
+        if((n.mode&0xf000u)==0040000u){rc=mc_incoming(c,id,&n);if(rc)return rc;}
+    }
+    /* Recover entire directory subtrees before individual files so
+     * hardlinks inside the recovered subtree retain their identities. */
+    for(uint32_t id=2;id<=v->inode_count;++id){
+        if(mc_bit(c->seen,id)||!mc_bit(c->imap,id)||c->incoming[id])continue;
+        CheckNode n;int rc=mc_node(id,&n);if(rc)return rc;
+        if((n.mode&0xf000u)==0040000u){rc=mc_attach(c,id);if(rc)return rc;}
+    }
+    for(uint32_t id=2;id<=v->inode_count;++id){
+        if(mc_bit(c->seen,id)||!mc_bit(c->imap,id))continue;
+        CheckNode n;int rc=mc_node(id,&n);if(rc)return rc;
+        unsigned type=n.mode&0xf000u;
+        if(type==0040000u)return IFS_FS_CORRUPT; /* detached cycle */
+        if(mc_type(type)){rc=mc_attach(c,id);if(rc)return rc;}
+        else{for(unsigned i=0;i<v->inode_bytes;++i)if(n.raw[i])return IFS_FS_CORRUPT;}
+    }
+    return IFS_FS_OK;
+}
+/* Lookup and insertion against the staged root inode, including previously
+ * recovered names. Corrected allocation bits are already staged before
+ * allocation occurs, so no live zone can be selected as free. */
+static int mc_root_slot(Mutation *t,uint8_t *root,const char *name,uint64_t *slot,int *exists)
+{
+    unsigned width=session.media.directory_bytes,prefix=mut_dirprefix(),bs=mut_blocksize();
+    *slot=mut_size(root);*exists=0;
+    size_t len=strlen(name);
+    for(uint64_t at=0;at<mut_size(root);at+=width){
+        uint32_t z;int rc=mut_zone(t,root,at/bs,0,&z);if(rc||!z)return rc?rc:IFS_FS_CORRUPT;
+        MutPatch *p;rc=mut_patch(t,z,&p);if(rc)return rc;
+        uint8_t *d=p->after+at%bs;
+        if(!mut_dirid(d)){if(*slot==mut_size(root))*slot=at;continue;}
+        if(!memcmp(d+prefix,name,len)&&(len==session.media.name_bytes||!d[prefix+len])){*exists=1;return IFS_FS_OK;}
+    }
+    return IFS_FS_OK;
+}
+static int mc_publish_orphans(MinixCheck *c)
+{
+    const IfsMinixVolume *v=&session.media;
+    MutPatch *p;uint8_t *root;
+    int rc=mut_inode(c->tx,1,&p,&root);if(rc)return rc;
+    for(uint32_t id=2;id<=v->inode_count;++id){
+        if(!mc_bit(c->reattach,id))continue;
+        char name[15];static const char hex[]="0123456789abcdef";
+        memcpy(name,"lost",4);
+        for(unsigned i=0;i<8;++i)name[4+i]=hex[(id>>(28-4*i))&15u];
+        name[12]=0;
+        uint64_t slot;int exists;
+        for(unsigned suffix=0;;++suffix){
+            if(suffix>256u)return IFS_FS_EXISTS;
+            if(suffix){unsigned x=suffix-1;name[12]=hex[x>>4];name[13]=hex[x&15u];name[14]=0;}
+            rc=mc_root_slot(c->tx,root,name,&slot,&exists);if(rc)return rc;
+            if(!exists)break;
+        }
+        rc=mut_dent(c->tx,root,slot,id,name);if(rc)return rc;
+        p->dirty=1;
+    }
+    return IFS_FS_OK;
+}
 static int mc_scan(void *volume,uint32_t flags,uint64_t *errors,int repair)
 {
     if(!errors)return IFS_FS_INVALID;
     *errors=0;
     if(!live(volume)||flags)return IFS_FS_INVALID;
-    if(session.reloc_state==2||session.reloc_plan)return IFS_FS_BUSY;
+    if(session.reloc_state==2||session.reloc_plan||handles)return IFS_FS_BUSY;
     if(repair&&(!session.host.write_at||!session.host.flush||
-       (session.host.capabilities&IFS_FS_HOST_READ_ONLY)))return IFS_FS_ACCESS;
+       (session.host.capabilities&IFS_FS_HOST_READ_ONLY)||
+       !(session.host.capabilities&IFS_FS_HOST_EXCLUSIVE)||
+       !(session.host.capabilities&IFS_FS_HOST_DURABLE)))return IFS_FS_ACCESS;
     const IfsMinixVolume *v=&session.media;const IfsFsHostRuntimeV2 *h=&session.host;
     const size_t ib=(size_t)v->inode_count/8u+1u,zb=(size_t)(v->zone_count-v->first_data_zone)/8u+1u;
     const uint64_t words=(uint64_t)v->inode_count+1u;
@@ -181,16 +281,20 @@ static int mc_scan(void *volume,uint32_t flags,uint64_t *errors,int repair)
     c.refs=h->allocate(h->context,(size_t)words*sizeof(uint32_t));
     c.parent=h->allocate(h->context,(size_t)words*sizeof(uint32_t));
     c.queue=h->allocate(h->context,(size_t)words*sizeof(uint32_t));
+    c.incoming=h->allocate(h->context,(size_t)words*sizeof(uint32_t));
+    c.reattach=h->allocate(h->context,ib);
     if(repair)c.tx=mut_begin();
-    if(!c.imap||!c.zmap||!c.seen||!c.owned||!c.refs||!c.parent||!c.queue||(repair&&!c.tx))goto done;
+    if(!c.imap||!c.zmap||!c.seen||!c.owned||!c.refs||!c.parent||!c.queue||!c.incoming||!c.reattach||(repair&&!c.tx))goto done;
     memset(c.seen,0,ib);memset(c.owned,0,zb);
     memset(c.refs,0,(size_t)words*sizeof(uint32_t));memset(c.parent,0,(size_t)words*sizeof(uint32_t));
+    memset(c.incoming,0,(size_t)words*sizeof(uint32_t));memset(c.reattach,0,ib);
     rc=ifs_fs_host_read_bytes_v2(h,(uint64_t)2u*v->block_bytes,c.imap,(uint32_t)ib);
     if(!rc)rc=ifs_fs_host_read_bytes_v2(h,(uint64_t)(2u+v->bitmap_inode_blocks)*v->block_bytes,c.zmap,(uint32_t)zb);
     if(rc)goto done;
     mc_mark(c.seen,0);mc_mark(c.owned,0);mc_mark(c.seen,1);
     c.parent[1]=1;c.queue[c.count++]=1;
     for(uint32_t i=0;i<c.count;++i){rc=mc_walk(&c,c.queue[i]);if(rc)goto done;}
+    rc=mc_orphans(&c);if(rc)goto done;
     for(uint32_t id=1;id<=v->inode_count;++id){
         if(mc_cancel()){rc=IFS_FS_BUSY;goto done;}
         int expected=mc_bit(c.seen,id),actual=mc_bit(c.imap,id);
@@ -219,9 +323,12 @@ static int mc_scan(void *volume,uint32_t flags,uint64_t *errors,int repair)
         int expected=mc_bit(c.owned,bit),actual=mc_bit(c.zmap,bit);
         if(expected==actual)continue;
         ++c.errors;
-        if(repair){int old;rc=mut_bit(c.tx,1,bit,expected?1:-1,&old);if(rc)goto done;}
+        if(repair){int old;rc=mut_bit(c.tx,1,bit,expected?1:-1,&old);if(rc)goto done;
+            if(bit){if(expected)++c.tx->allocated;else ++c.tx->freed;}}
     }
     if(repair){
+        rc=count_free_zones(v,h,&session.verified_free_zones);if(rc)goto done;
+        rc=mc_publish_orphans(&c);if(rc)goto done;
         rc=mut_commit(c.tx);if(rc)goto done;
         rc=count_free_zones(v,h,&session.verified_free_zones);if(rc)goto done;
         session.write_fault=0;
@@ -237,6 +344,8 @@ done:
     if(c.refs)h->release(h->context,c.refs);
     if(c.parent)h->release(h->context,c.parent);
     if(c.queue)h->release(h->context,c.queue);
+    if(c.incoming)h->release(h->context,c.incoming);
+    if(c.reattach)h->release(h->context,c.reattach);
     return rc;
 }
 static int guarded_check(void *v,uint32_t flags,uint64_t *errors)
