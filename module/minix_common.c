@@ -751,9 +751,10 @@ static int mut_slot(const IfsMinixInode *dir,const char *name,uint64_t *at,uint3
             return last_read_error!=IFS_FS_OK?last_read_error:IFS_FS_CORRUPT;
         uint32_t n=mut_dirid(rec);
         if(n>session.media.inode_count)return IFS_FS_CORRUPT;
-        if(!n){if(*at==dir->size_bytes)*at=off;continue;}
+        if(!n){if(!*id&&*at==dir->size_bytes)*at=off;continue;}
         if(!memcmp(rec+prefix,name,count)&&(count==session.media.name_bytes||!rec[prefix+count])){
-            *at=off;*id=n;return IFS_FS_OK;
+            if(*id)return IFS_FS_CORRUPT;
+            *at=off;*id=n;
         }
     }
     return IFS_FS_OK;

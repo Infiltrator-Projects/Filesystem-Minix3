@@ -295,7 +295,7 @@ static int run_variant(uint32_t version, uint32_t name_bytes)
         const IfsFsMetadataOpsV2 *meta=(const void *)ifs_fs_group_v2(common,IFS_FS_GROUP_METADATA);
         IfsFsMetadataV2 metadata={.structure_bytes=sizeof(metadata)};
         if (!meta || !meta->get || meta->set ||
-            meta->header.capabilities!=IFS_FS_META_GET_MODE ||
+            meta->header.capabilities!=(IFS_FS_META_GET_MODE|IFS_FS_META_READLINK|IFS_FS_META_HARDLINK|IFS_FS_META_SYMLINK) ||
             meta->get(opened,"/HELLO.TXT",&metadata)!=IFS_FS_OK ||
             metadata.mask!=IFS_FS_META_GET_MODE || metadata.mode!=0100644u ||
             metadata.owner!=1234u || metadata.group!=(version==1u?201u:4321u) ||
@@ -370,7 +370,7 @@ static int run_variant(uint32_t version, uint32_t name_bytes)
            volume_ops->query(opened,&volume_info)!=IFS_FS_OK ||
            volume_info.variant!=version ||
            volume_info.free_bytes!=2u*BS || !volume_ops->format ||
-           !core->create || core->truncate ||
+           !core->create || !core->truncate || !core->rename || !core->remove ||
            core->create(opened,"/NEW.TXT",IFS_FS_ENTRY_FILE)!=IFS_FS_ACCESS)
             return fail("V2 unsupported mutation capability falsely accepted");
         {
@@ -415,7 +415,31 @@ static int run_variant(uint32_t version, uint32_t name_bytes)
                       bytes,7u)!=IFS_FS_OK ||
            memcmp(bytes,"wXYZfoo",7u))
             return fail("Strict V2 bounded native write/read mismatch");
-        if(core->write(opened,"/HELLO.TXT",9u*BS+6u,"X",1u)!=IFS_FS_UNSUPPORTED ||
+        /* Native V1/V2/V3 use distinct inode, directory and pointer
+         * layouts. Exercise namespace and reclamation on each fixture. */
+        if(core->create(opened,"/DIR",IFS_FS_ENTRY_DIRECTORY)!=IFS_FS_OK ||
+           core->create(opened,"/DIR/FILE",IFS_FS_ENTRY_FILE)!=IFS_FS_OK ||
+           core->write(opened,"/DIR/FILE",2u*BS+1u,"X",1u)!=IFS_FS_OK ||
+           core->read(opened,"/DIR/FILE",2u*BS,bytes,2u)!=IFS_FS_OK ||
+           bytes[0]!=0u || bytes[1]!='X' ||
+           meta->hardlink(opened,"/DIR/FILE","/ALIAS")!=IFS_FS_OK ||
+           core->rename(opened,"/DIR/FILE","/MOVED")!=IFS_FS_OK ||
+           core->remove(opened,"/ALIAS")!=IFS_FS_OK ||
+           core->truncate(opened,"/MOVED",0u)!=IFS_FS_OK ||
+           core->remove(opened,"/MOVED")!=IFS_FS_OK ||
+           core->remove(opened,"/DIR")!=IFS_FS_OK ||
+           meta->symlink(opened,"/LINK","/HELLO.TXT")!=IFS_FS_OK)
+            return fail("native Minix namespace or sparse allocation failed");
+        {
+            char target[64];uint32_t used=0;
+            if(meta->readlink(opened,"/LINK",target,sizeof(target),&used)!=IFS_FS_OK ||
+               strcmp(target,"/HELLO.TXT") || used!=9u+1u ||
+               core->remove(opened,"/LINK")!=IFS_FS_OK)
+                return fail("native Minix symlink or reclamation failed");
+        }
+        if(core->write(opened,"/HELLO.TXT",9u*BS+6u,"X",1u)!=IFS_FS_OK ||
+           core->read(opened,"/HELLO.TXT",9u*BS+5u,bytes,2u)!=IFS_FS_OK ||
+           bytes[0]!=0u || bytes[1]!='X' ||
            core->write(opened,"/../HELLO.TXT",0u,"X",1u)!=IFS_FS_INVALID ||
            volume_ops->sync(opened)!=IFS_FS_OK ||
            core->unmount(opened)!=IFS_FS_OK ||
