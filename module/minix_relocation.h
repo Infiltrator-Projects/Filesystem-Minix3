@@ -17,7 +17,8 @@ typedef struct {
     uint32_t inode,logical,old_zone,new_zone;
 } MrIntent;
 typedef struct {
-    uint32_t inode,bytes,count,target,reserve;
+    uint32_t inode,bytes,count,target,reserve,allocated;
+    uint64_t holes;
 } MrFile;
 typedef struct {
     uint32_t count,policy;
@@ -122,26 +123,26 @@ static int mr_pointer(uint32_t inode,uint32_t logical,uint64_t *at,uint32_t *zon
     if(native()->inode(v,inode,&f)!=0)return IFS_FS_CORRUPT;
     if((f.mode&0xf000u)!=IFS_MINIX_MODE_REGULAR ||
        (uint64_t)logical*v->block_bytes>=f.size_bytes)return IFS_FS_CORRUPT;
-    const uint64_t n=v->block_bytes/4u;
+    const uint64_t n=v->block_bytes/v->pointer_bytes;
     uint64_t k=logical,ix[3]={0};unsigned slot,levels=0;
     if(k<7u)slot=(unsigned)k;
     else if((k-=7u)<n){slot=7u;levels=1u;ix[0]=k;}
     else if((k-=n)<n*n){slot=8u;levels=2u;ix[0]=k/n;ix[1]=k%n;}
-    else if((k-=n*n)<n*n*n){
+    else if(v->version!=1u&&(k-=n*n)<n*n*n){
         slot=9u;levels=3u;ix[0]=k/(n*n);ix[1]=(k/n)%n;ix[2]=k%n;
     }else return IFS_FS_CORRUPT;
     *at=(uint64_t)v->inode_table_block*v->block_bytes+
-        (uint64_t)(inode-1u)*64u+24u+4u*slot;
+        (uint64_t)(inode-1u)*v->inode_bytes+(v->version==1u?14u:24u)+v->pointer_bytes*slot;
     *zone=f.zone[slot];
     for(unsigned i=0;i<levels;++i) {
         int used=0;
         int rc=mr_bit(*zone,-1,&used);
         if(rc!=IFS_FS_OK)return rc;
         if(!used)return IFS_FS_CORRUPT;
-        *at=(uint64_t)*zone*v->block_bytes+4u*ix[i];
-        uint8_t raw[4];rc=mr_read(*at,raw,sizeof raw);
+        *at=(uint64_t)*zone*v->block_bytes+v->pointer_bytes*ix[i];
+        uint8_t raw[4];rc=mr_read(*at,raw,v->pointer_bytes);
         if(rc!=IFS_FS_OK)return rc;
-        *zone=mut_get32(raw);
+        *zone=mut_ptr(raw);
     }
     return mr_zone_valid(*zone)?IFS_FS_OK:IFS_FS_CORRUPT;
 }
@@ -172,8 +173,8 @@ static int mr_replay(const MrIntent *j)
     if(rc!=IFS_FS_OK)return rc;
     if(!new_used){rc=mr_bit(j->new_zone,1,&new_used);if(rc!=IFS_FS_OK)return rc;}
     if(current!=j->new_zone) {
-        uint8_t raw[4];mut_put32(raw,j->new_zone);
-        rc=mr_write(at,raw,sizeof raw);
+        uint8_t raw[4];mut_setptr(raw,j->new_zone);
+        rc=mr_write(at,raw,session.media.pointer_bytes);
         if(rc!=IFS_FS_OK)return rc;
     }
     if(old_used){rc=mr_bit(j->old_zone,0,&old_used);if(rc!=IFS_FS_OK)return rc;}
@@ -220,8 +221,8 @@ static int mr_claim(uint32_t zone,unsigned depth,const uint8_t *allocated,
     uint8_t *block=session.host.allocate(session.host.context,bs);
     if(!block)return IFS_FS_NO_MEMORY;
     int rc=mr_read((uint64_t)zone*bs,block,bs);
-    for(uint32_t i=0u;rc==IFS_FS_OK && i<bs;i+=4u)
-        rc=mr_claim(mut_get32(block+i),depth-1u,allocated,owned);
+    for(uint32_t i=0u;rc==IFS_FS_OK && i<bs;i+=mut_width())
+        rc=mr_claim(mut_ptr(block+i),depth-1u,allocated,owned);
     session.host.release(session.host.context,block);
     return rc;
 }
@@ -230,7 +231,7 @@ static int mr_plan(void *volume,const char *path,uint32_t policy,void **out)
     if(!out)return IFS_FS_INVALID;
     *out=NULL;
     if(!live(volume) || !path || (policy!=0u && policy!=10u))return IFS_FS_INVALID;
-    if(session.reloc_state!=1 || session.write_fault)return IFS_FS_UNSUPPORTED;
+    if(session.reloc_state==2 || session.write_fault)return IFS_FS_BUSY;
     if(session.reloc_plan || mr_generation==UINTPTR_MAX)return IFS_FS_BUSY;
     const IfsMinixVolume *v=&session.media;
     const uint32_t bs=v->block_bytes;
@@ -274,17 +275,19 @@ static int mr_plan(void *volume,const char *path,uint32_t policy,void **out)
         if(mode!=IFS_MINIX_MODE_REGULAR || !f.size_bytes || (selected && ino!=selected))
             continue;
         const uint32_t count=(uint32_t)(((uint64_t)f.size_bytes+bs-1u)/bs);
-        uint32_t prev=0u;int fragmented=0;
+        uint32_t prev=0u,allocated=0u;int fragmented=0;
+        uint64_t holes=UINT64_C(14695981039346656037);
         for(uint32_t i=0u;i<count;++i) {
             uint32_t z=0;
             if(ifs_minix_data_zone(v,&f,i,&z)!=0){rc=IFS_FS_CORRUPT;goto done;}
-            if(!z){rc=IFS_FS_UNSUPPORTED;goto done;}
-            if(i && z!=prev+1u)fragmented=1;
-            prev=z;
+            holes=(holes^(z!=0u))*UINT64_C(1099511628211);
+            if(!z)continue;
+            if(allocated && z!=prev+1u)fragmented=1;
+            ++allocated;prev=z;
         }
-        if(!fragmented && !policy)continue;
-        p->files[p->count++]=(MrFile){ino,f.size_bytes,count,0u,
-                                      policy?(count+9u)/10u:0u};
+        if(!allocated||(!fragmented&&!policy))continue;
+        p->files[p->count++]=(MrFile){.inode=ino,.bytes=f.size_bytes,.count=count,
+            .reserve=policy?(allocated+9u)/10u:0u,.allocated=allocated,.holes=holes};
     }
     for(uint32_t zone=v->first_data_zone;zone<v->zone_count;++zone) {
         const uint32_t bit=zone-v->first_data_zone+1u;
@@ -296,7 +299,7 @@ static int mr_plan(void *volume,const char *path,uint32_t policy,void **out)
     uint32_t cursor=v->first_data_zone;
     for(uint32_t i=0u;i<p->count;++i) {
         MrFile *f=&p->files[i];
-        const uint64_t need=(uint64_t)f->count+f->reserve;
+        const uint64_t need=(uint64_t)f->allocated+f->reserve;
         uint32_t run=0u;
         for(;cursor<v->zone_count;++cursor) {
             if(mr_cancelled()){rc=IFS_FS_BUSY;goto done;}
@@ -329,15 +332,21 @@ static int mr_execute(void *volume,void *token,uint64_t *moved)
     MrPlan *p=mr_get(volume,token);
     if(!p || p->executed)return IFS_FS_INVALID;
     if(!mr_writable())return IFS_FS_ACCESS;
-    if(session.reloc_state!=1 || session.write_fault)return IFS_FS_IO_ERROR;
+    if(session.reloc_state==2 || session.write_fault)return IFS_FS_IO_ERROR;
     for(uint32_t i=0u;i<p->count;++i) {
         const MrFile *f=&p->files[i];
+        uint32_t ordinal=0;
+        IfsMinixInode inode;
+        if(native()->inode(&session.media,f->inode,&inode)||inode.size_bytes!=f->bytes)return IFS_FS_CORRUPT;
         for(uint32_t k=0u;k<f->count;++k) {
             if(mr_cancelled())return IFS_FS_BUSY;
+            uint32_t z=0;
+            if(ifs_minix_data_zone(&session.media,&inode,k,&z))return IFS_FS_CORRUPT;
+            if(!z)continue;
             uint64_t at;uint32_t old;int old_used=0,new_used=0;
             int rc=mr_pointer(f->inode,k,&at,&old);
             if(rc!=IFS_FS_OK)return rc;
-            MrIntent j={f->inode,k,old,f->target+k};
+            MrIntent j={f->inode,k,old,f->target+ordinal++};
             rc=mr_bit(old,-1,&old_used);
             if(rc==IFS_FS_OK)rc=mr_bit(j.new_zone,-1,&new_used);
             if(rc!=IFS_FS_OK)return rc;
@@ -346,9 +355,19 @@ static int mr_execute(void *volume,void *token,uint64_t *moved)
             if(rc!=IFS_FS_OK)return rc;
             /* If journal publication itself fails, its state is uncertain.
              * Poison further mutations until the record is re-read. */
-            session.reloc_state=2;
-            rc=mr_journal_write(&j);
-            if(rc==IFS_FS_OK)rc=mr_replay(&j);
+            if(session.reloc_state==1){
+                session.reloc_state=2;
+                rc=mr_journal_write(&j);
+                if(rc==IFS_FS_OK)rc=mr_replay(&j);
+            }else{
+                /* Foreign and legacy volumes never receive private
+                 * metadata. Copy+flush, allocate+flush, publish pointer
+                 * then release+flush. An interruption can leak one zone;
+                 * the native ownership repair can reclaim it. */
+                rc=mr_bit(j.new_zone,1,&new_used);
+                if(!rc){uint8_t raw[4];mut_setptr(raw,j.new_zone);rc=mr_write(at,raw,mut_width());}
+                if(!rc)rc=mr_bit(old,0,&old_used);
+            }
             if(rc!=IFS_FS_OK){session.write_fault=1;return rc;}
             const uint64_t left=(uint64_t)f->bytes-(uint64_t)k*session.media.block_bytes;
             *moved+=left<session.media.block_bytes?left:session.media.block_bytes;
@@ -360,21 +379,24 @@ static int mr_execute(void *volume,void *token,uint64_t *moved)
 static int mr_verify(void *volume,void *token)
 {
     MrPlan *p=mr_get(volume,token);
-    if(!p || !p->executed || session.reloc_state!=1 || session.write_fault)
+    if(!p || !p->executed || session.reloc_state==2 || session.write_fault)
         return IFS_FS_INVALID;
     for(uint32_t i=0u;i<p->count;++i) {
         const MrFile *f=&p->files[i];
         IfsMinixInode inode;
         if(native()->inode(&session.media,f->inode,&inode)!=0 ||
            inode.size_bytes!=f->bytes)return IFS_FS_CORRUPT;
+        uint32_t ordinal=0;uint64_t holes=UINT64_C(14695981039346656037);
         for(uint32_t k=0u;k<f->count;++k) {
             uint32_t zone=0;
-            if(ifs_minix_data_zone(&session.media,&inode,k,&zone)!=0 ||
-               zone!=f->target+k)return IFS_FS_CORRUPT;
+            if(ifs_minix_data_zone(&session.media,&inode,k,&zone)!=0)return IFS_FS_CORRUPT;
+            holes=(holes^(zone!=0u))*UINT64_C(1099511628211);
+            if(zone&&zone!=f->target+ordinal++)return IFS_FS_CORRUPT;
         }
+        if(ordinal!=f->allocated||holes!=f->holes)return IFS_FS_CORRUPT;
         for(uint32_t k=0u;k<f->reserve;++k) {
             int used=0;
-            int rc=mr_bit(f->target+f->count+k,-1,&used);
+            int rc=mr_bit(f->target+f->allocated+k,-1,&used);
             if(rc!=IFS_FS_OK)return rc;
             if(used)return IFS_FS_CORRUPT;
         }

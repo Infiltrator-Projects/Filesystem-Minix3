@@ -1060,7 +1060,7 @@ static int allocation_map(void *volume,uint64_t first,IfsFsAllocationRangeV2 *ra
     const IfsMinixVolume *v=&session.media;const IfsFsHostRuntimeV2 *h=&session.host;
     if(!live(volume)||!ranges||!capacity||first>h->volume_bytes)
         return v2_leave_operation(IFS_FS_INVALID);
-    if(session.reloc_state!=1 || session.write_fault)return v2_leave_operation(IFS_FS_UNSUPPORTED);
+    if(session.reloc_state==2 || session.write_fault)return v2_leave_operation(IFS_FS_BUSY);
     uint32_t bs=v->block_bytes,ib=v->inode_count/8u+1u,zb=(v->zone_count-v->first_data_zone)/8u+1u;
     uint8_t *imap=h->allocate(h->context,ib),*zmap=h->allocate(h->context,zb),
             *owned=h->allocate(h->context,zb);
