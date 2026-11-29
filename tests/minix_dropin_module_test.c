@@ -145,6 +145,7 @@ static void fixture(uint32_t version, uint32_t namelen)
     root = disk + 4u*BS;
     file = root + inode_size;
     inode_init(root, version, 0x41edu, 3u * stride, 8u);
+    if(version==1u)root[13]=2u;else w16(root+2,2u);
     inode_init(file, version, 0x81a4u, 9u*BS+5u, 10u);
     if (version==1u) { w16(file+2u,1234u); file[12]=201u; }
     else { w16(file+4u,1234u); w16(file+6u,4321u); }
@@ -294,10 +295,10 @@ static int run_variant(uint32_t version, uint32_t name_bytes)
             return fail("V2 native directory or file data mismatch");
         const IfsFsMetadataOpsV2 *meta=(const void *)ifs_fs_group_v2(common,IFS_FS_GROUP_METADATA);
         IfsFsMetadataV2 metadata={.structure_bytes=sizeof(metadata)};
-        if (!meta || !meta->get || meta->set ||
-            meta->header.capabilities!=(IFS_FS_META_GET_MODE|IFS_FS_META_READLINK|IFS_FS_META_HARDLINK|IFS_FS_META_SYMLINK) ||
+        if (!meta || !meta->get || !meta->set ||
+            meta->header.capabilities!=(IFS_FS_META_GET_MODE|IFS_FS_META_GET_TIMES|IFS_FS_META_READLINK|IFS_FS_META_HARDLINK|IFS_FS_META_SYMLINK|IFS_FS_META_SET_MODE|IFS_FS_META_SET_TIMES|IFS_FS_META_GET_XATTR|IFS_FS_META_SET_XATTR) ||
             meta->get(opened,"/HELLO.TXT",&metadata)!=IFS_FS_OK ||
-            metadata.mask!=IFS_FS_META_GET_MODE || metadata.mode!=0100644u ||
+            metadata.mask!=(IFS_FS_METADATA_MODE|IFS_FS_METADATA_OWNER|IFS_FS_METADATA_GROUP|IFS_FS_METADATA_MODIFIED|(version==1u?0u:IFS_FS_METADATA_ACCESSED|IFS_FS_METADATA_CHANGED)) || metadata.mode!=0100644u ||
             metadata.owner!=1234u || metadata.group!=(version==1u?201u:4321u) ||
             meta->get(opened,"/ABSENT",&metadata)!=IFS_FS_NOT_FOUND)
             return fail("Common V2 native Minix ownership or mode mismatch");

@@ -333,6 +333,10 @@ static int fill(IfsFsEntryV2 *out,const IfsMinixInode *inode,
     case IFS_MINIX_MODE_REGULAR:type=IFS_FS_ENTRY_FILE;break;
     case IFS_MINIX_MODE_DIRECTORY:type=IFS_FS_ENTRY_DIRECTORY;break;
     case IFS_MINIX_MODE_SYMLINK:type=IFS_FS_ENTRY_LINK;break;
+    case 0020000u:type=IFS_FS_ENTRY_CHAR_DEVICE;break;
+    case 0060000u:type=IFS_FS_ENTRY_BLOCK_DEVICE;break;
+    case 0010000u:type=IFS_FS_ENTRY_FIFO;break;
+    case 0140000u:type=IFS_FS_ENTRY_SOCKET;break;
     default:return IFS_FS_UNSUPPORTED;
     }
     memcpy(out->name,name,bytes);
@@ -803,7 +807,7 @@ static int mut_drop(Mutation *t,IfsMinixInode *node,uint8_t *parent)
 static int create_node(void *volume,const char *path,uint32_t type,const char *target)
 {
     int rc=mut_allowed(volume);if(rc)return rc;
-    if(type!=IFS_FS_ENTRY_FILE&&type!=IFS_FS_ENTRY_DIRECTORY&&type!=IFS_FS_ENTRY_LINK)return IFS_FS_UNSUPPORTED;
+    if(type<IFS_FS_ENTRY_FILE||type>IFS_FS_ENTRY_SOCKET)return IFS_FS_UNSUPPORTED;
     size_t targetlen=0;
     if(type==IFS_FS_ENTRY_LINK){if(!target)return IFS_FS_INVALID;targetlen=strnlen(target,mut_blocksize());
         if(!targetlen||targetlen>=mut_blocksize())return IFS_FS_INVALID;}
@@ -816,7 +820,8 @@ static int create_node(void *volume,const char *path,uint32_t type,const char *t
     rc=mut_inode(t,ino,&fp,&f);if(rc)goto done;
     rc=mut_inode(t,dir.inode_number,&dp,&d);if(rc)goto done;
     memset(f,0,session.media.inode_bytes);
-    mut_put16(f,type==IFS_FS_ENTRY_FILE?0100644u:type==IFS_FS_ENTRY_DIRECTORY?0040755u:0120777u);
+    static const uint16_t modes[]={0,0100644u,0040755u,0120777u,0020600u,0060600u,0010600u,0140600u};
+    mut_put16(f,modes[type]);
     mut_setlinks(f,type==IFS_FS_ENTRY_DIRECTORY?2:1);
     if(session.media.version==1u){mut_put16(f+2,dir.uid);f[12]=(uint8_t)dir.gid;}
     else{mut_put16(f+4,dir.uid);mut_put16(f+6,dir.gid);}
@@ -993,7 +998,7 @@ static int map_file(void *volume,const char *path,uint64_t first,
         uint64_t position;
         if(ifs_minix_data_zone(&session.media,&inode,first+i,&zones[i])!=0)
             return IFS_FS_CORRUPT;
-        if(!zones[i])return IFS_FS_UNSUPPORTED;
+        if(!zones[i])continue;
         position=(uint64_t)zones[i]*session.media.block_bytes;
         if(position>=session.media.volume_bytes ||
            session.media.block_bytes>session.media.volume_bytes-position)
@@ -1006,7 +1011,7 @@ static int map_file(void *volume,const char *path,uint64_t first,
         out[i].physical_offset=(uint64_t)zones[i]*session.media.block_bytes;
         out[i].length=remaining<session.media.block_bytes?
                       remaining:session.media.block_bytes;
-        out[i].flags=0u;
+        out[i].flags=zones[i]?0u:IFS_FS_EXTENT_HOLE;
         out[i].reserved=0u;
     }
     *written=(uint32_t)count;
@@ -1285,20 +1290,97 @@ static const IfsFsVolumeOpsV2 volume_ops={
 };
 /* Report real native ownership and mode, never synthetic POSIX defaults.
  * Minix disk versions differ in ownership width and have no birth time. */
+static uint32_t md_u16(const uint8_t *p){return (uint32_t)p[0]|((uint32_t)p[1]<<8);}
+static uint32_t md_u32(const uint8_t *p){return md_u16(p)|(md_u16(p+2)<<16);}
 static int metadata_get(void *volume,const char *path,IfsFsMetadataV2 *out)
 {
-    if (!out || out->structure_bytes<sizeof(*out)) return IFS_FS_INVALID;
-    if (!v2_enter_operation()) return IFS_FS_BUSY;
-    if (!live(volume)) return v2_leave_operation(IFS_FS_INVALID);
+    if(!out || out->structure_bytes<sizeof(*out))return IFS_FS_INVALID;
+    if(!v2_enter_operation())return IFS_FS_BUSY;
+    if(!live(volume))return v2_leave_operation(IFS_FS_INVALID);
     last_read_error=IFS_FS_OK;
-    IfsMinixInode inode;
-    int rc=resolve(path,&inode,NULL,NULL);
-    if (rc==IFS_FS_OK)
-        *out=(IfsFsMetadataV2){.structure_bytes=sizeof(*out),
-            .mask=IFS_FS_META_GET_MODE,.mode=inode.mode,
-            .owner=inode.uid,.group=inode.gid};
-    return v2_leave_operation(rc);
+    IfsMinixInode inode;int rc=resolve(path,&inode,NULL,NULL);
+    if(rc)return v2_leave_operation(rc);
+    uint8_t raw[64];uint64_t pos=(uint64_t)session.media.inode_table_block*session.media.block_bytes+
+        (uint64_t)(inode.inode_number-1)*session.media.inode_bytes;
+    rc=ifs_fs_host_read_bytes_v2(&session.host,pos,raw,session.media.inode_bytes);
+    if(rc)return v2_leave_operation(rc);
+    *out=(IfsFsMetadataV2){.structure_bytes=sizeof(*out),
+        .mask=IFS_FS_METADATA_MODE|IFS_FS_METADATA_OWNER|IFS_FS_METADATA_GROUP|IFS_FS_METADATA_MODIFIED,
+        .mode=inode.mode,.owner=inode.uid,.group=inode.gid};
+    if(session.media.version==1u)out->modified_ns=(int64_t)md_u32(raw+8)*INT64_C(1000000000);
+    else{
+        out->mask|=IFS_FS_METADATA_ACCESSED|IFS_FS_METADATA_CHANGED;
+        out->accessed_ns=(int64_t)md_u32(raw+12)*INT64_C(1000000000);
+        out->modified_ns=(int64_t)md_u32(raw+16)*INT64_C(1000000000);
+        out->changed_ns=(int64_t)md_u32(raw+20)*INT64_C(1000000000);
+    }
+    return v2_leave_operation(IFS_FS_OK);
 }
+static int device_get(void *volume,const char *path,const char *key,void *data,uint32_t capacity,uint32_t *bytes)
+{
+    if(!key||!bytes||(!data&&capacity))return IFS_FS_INVALID;
+    *bytes=0;
+    if(!v2_enter_operation())return IFS_FS_BUSY;
+    if(!live(volume))return v2_leave_operation(IFS_FS_INVALID);
+    if(strcmp(key,IFS_FS_DEVICE_PROPERTY))return v2_leave_operation(IFS_FS_NOT_FOUND);
+    IfsMinixInode inode;last_read_error=IFS_FS_OK;
+    int rc=resolve(path,&inode,NULL,NULL);if(rc)return v2_leave_operation(rc);
+    if((inode.mode&0xf000u)!=0020000u&&(inode.mode&0xf000u)!=0060000u)return v2_leave_operation(IFS_FS_NOT_FOUND);
+    *bytes=sizeof(IfsFsDeviceNumberV2);if(capacity<*bytes)return v2_leave_operation(IFS_FS_NO_SPACE);
+    IfsFsDeviceNumberV2 dev={.major_number=(inode.zone[0]>>8)&255u,.minor_number=inode.zone[0]&255u};
+    memcpy(data,&dev,sizeof(dev));return v2_leave_operation(IFS_FS_OK);
+}
+#if !defined(IFS_MINIX_FIRMWARE_BUILD)
+static int metadata_set_impl(void *volume,const char *path,const IfsFsMetadataV2 *m)
+{
+    int rc=mut_allowed(volume);if(rc)return rc;
+    if(!m||m->structure_bytes<sizeof(*m)||!m->mask||(m->mask&~IFS_FS_METADATA_ALL))return IFS_FS_INVALID;
+    if(m->mask&(IFS_FS_METADATA_CREATED|IFS_FS_METADATA_ATTRIBUTES))return IFS_FS_UNSUPPORTED;
+    if(session.media.version==1u&&(m->mask&(IFS_FS_METADATA_ACCESSED|IFS_FS_METADATA_CHANGED)))return IFS_FS_UNSUPPORTED;
+    IfsMinixInode node;last_read_error=IFS_FS_OK;
+    rc=resolve(path,&node,NULL,NULL);if(rc)return rc;
+    if((m->mask&IFS_FS_METADATA_MODE)&&(m->mode>65535u||(m->mode&0xf000u)!=(node.mode&0xf000u)))return IFS_FS_INVALID;
+    if((m->mask&IFS_FS_METADATA_OWNER)&&m->owner>65535u)return IFS_FS_INVALID;
+    if((m->mask&IFS_FS_METADATA_GROUP)&&m->group>(session.media.version==1u?255u:65535u))return IFS_FS_INVALID;
+    int64_t times[3]={m->modified_ns,m->accessed_ns,m->changed_ns};
+    uint32_t bits[3]={IFS_FS_METADATA_MODIFIED,IFS_FS_METADATA_ACCESSED,IFS_FS_METADATA_CHANGED};
+    for(unsigned i=0;i<3;++i)if((m->mask&bits[i])&&(times[i]<0||times[i]/INT64_C(1000000000)>UINT32_MAX))return IFS_FS_INVALID;
+    Mutation *t=mut_begin();if(!t)return IFS_FS_NO_MEMORY;
+    MutPatch *p;uint8_t *raw;
+    rc=mut_inode(t,node.inode_number,&p,&raw);
+    if(!rc){
+        if(m->mask&IFS_FS_METADATA_MODE)mut_put16(raw,m->mode);
+        if(m->mask&IFS_FS_METADATA_OWNER)mut_put16(raw+(session.media.version==1u?2u:4u),m->owner);
+        if(m->mask&IFS_FS_METADATA_GROUP){if(session.media.version==1u)raw[12]=(uint8_t)m->group;else mut_put16(raw+6,m->group);}
+        for(unsigned i=0;i<3;++i)if(m->mask&bits[i]){
+            unsigned offset=session.media.version==1u?8u:(i==0?16u:i==1?12u:20u);
+            mut_put32(raw+offset,(uint32_t)(times[i]/INT64_C(1000000000)));
+        }
+        p->dirty=1;
+    }
+    return mut_finish(t,rc);
+}
+static int guarded_metadata_set(void *v,const char *path,const IfsFsMetadataV2 *m)
+{if(!v2_enter_operation())return IFS_FS_BUSY;return v2_leave_operation(metadata_set_impl(v,path,m));}
+static int device_set_impl(void *volume,const char *path,const char *key,const void *data,uint32_t bytes,uint32_t flags)
+{
+    int rc=mut_allowed(volume);if(rc)return rc;
+    if(!key||!data||flags||bytes!=sizeof(IfsFsDeviceNumberV2))return IFS_FS_INVALID;
+    if(strcmp(key,IFS_FS_DEVICE_PROPERTY))return IFS_FS_UNSUPPORTED;
+    IfsFsDeviceNumberV2 dev;memcpy(&dev,data,sizeof(dev));
+    if(dev.major_number>255u||dev.minor_number>255u)return IFS_FS_INVALID;
+    IfsMinixInode node;last_read_error=IFS_FS_OK;
+    rc=resolve(path,&node,NULL,NULL);if(rc)return rc;
+    if((node.mode&0xf000u)!=0020000u&&(node.mode&0xf000u)!=0060000u)return IFS_FS_INVALID;
+    Mutation *t=mut_begin();if(!t)return IFS_FS_NO_MEMORY;
+    MutPatch *p;uint8_t *raw;
+    rc=mut_inode(t,node.inode_number,&p,&raw);
+    if(!rc){mut_setptr(mut_rootptr(raw,0),(dev.major_number<<8)|dev.minor_number);p->dirty=1;}
+    return mut_finish(t,rc);
+}
+static int guarded_device_set(void *v,const char *p,const char *k,const void *d,uint32_t n,uint32_t f)
+{if(!v2_enter_operation())return IFS_FS_BUSY;return v2_leave_operation(device_set_impl(v,p,k,d,n,f));}
+#endif
 static int guarded_readlink(void *volume,const char *path,char *out,uint32_t cap,uint32_t *bytes)
 {
     if(!bytes||(!out&&cap))return IFS_FS_INVALID;
@@ -1314,14 +1396,14 @@ static int guarded_readlink(void *volume,const char *path,char *out,uint32_t cap
 }
 static const IfsFsMetadataOpsV2 metadata_ops={
     .header={IFS_FS_GROUP_ABI_V2,sizeof(metadata_ops),
-             IFS_FS_GROUP_METADATA,0u,IFS_FS_META_GET_MODE|IFS_FS_META_READLINK
+             IFS_FS_GROUP_METADATA,0u,IFS_FS_META_GET_MODE|IFS_FS_META_GET_TIMES|IFS_FS_META_READLINK|IFS_FS_META_GET_XATTR
 #if !defined(IFS_MINIX_FIRMWARE_BUILD)
-        |IFS_FS_META_HARDLINK|IFS_FS_META_SYMLINK
+        |IFS_FS_META_HARDLINK|IFS_FS_META_SYMLINK|IFS_FS_META_SET_MODE|IFS_FS_META_SET_TIMES|IFS_FS_META_SET_XATTR
 #endif
     },
-    .get=metadata_get,.readlink=guarded_readlink
+    .get=metadata_get,.readlink=guarded_readlink,.get_xattr=device_get
 #if !defined(IFS_MINIX_FIRMWARE_BUILD)
-    ,.symlink=guarded_symlink,.hardlink=guarded_hardlink
+    ,.symlink=guarded_symlink,.hardlink=guarded_hardlink,.set=guarded_metadata_set,.set_xattr=guarded_device_set
 #endif
 };
 
