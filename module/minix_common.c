@@ -292,45 +292,88 @@ static int guarded_volume_sync(void *volume)
 }
 
 
-/* No symlink traversal; reject dot segments and trailing slashes. */
-static int resolve(const char *path,IfsMinixInode *inode,
-                   const char **basename,uint32_t *bytes)
+/* Common path arguments are absolute, normalized names. Native link
+ * payloads may themselves contain relative paths, dot and dot-dot.
+ * Follow intermediate links for ordinary lookup, optionally follow the
+ * final link, or reject every link for an explicit NOFOLLOW open. */
+static int resolve_mode(const char *path,IfsMinixInode *inode,
+                        const char **basename,uint32_t *bytes,int follow_final,int nofollow)
 {
-    const char *p;
-    if(!session.active || !path || path[0]!='/' || !inode)
-        return IFS_FS_INVALID;
-    if(native()->inode(&session.media,1u,inode)!=0)
-        return last_read_error!=IFS_FS_OK?last_read_error:IFS_FS_CORRUPT;
-    p=path+1;
-    if(!*p) {
-        if(basename)*basename="/";
-        if(bytes)*bytes=1u;
-        return IFS_FS_OK;
-    }
-    while(*p) {
-        IfsMinixDirent dent={0};
+    const IfsMinixVolume *v=&session.media;
+    if(!session.active||!path||path[0]!='/'||!inode)return IFS_FS_INVALID;
+    const char *p=path+1,*last="/";uint32_t lastlen=1;
+    size_t length=0;
+    while(*p){
         const char *start=p;
-        size_t n;
-        int rc;
-        while(*p && *p!='/')++p;
-        n=(size_t)(p-start);
-        if(!n || n>session.media.name_bytes ||
-           (n==1u && *start=='.') ||
-           (n==2u && start[0]=='.' && start[1]=='.'))
-            return IFS_FS_INVALID;
-        if((inode->mode&0xf000u)!=IFS_MINIX_MODE_DIRECTORY)
-            return IFS_FS_NOT_FOUND;
-        rc=native()->lookup(&session.media,inode,start,(uint32_t)n,&dent);
-        if(rc!=0)return rc==1?IFS_FS_NOT_FOUND:
-            last_read_error!=IFS_FS_OK?last_read_error:IFS_FS_CORRUPT;
-        if(native()->inode(&session.media,dent.inode_number,inode)!=0)
-            return last_read_error!=IFS_FS_OK?last_read_error:IFS_FS_CORRUPT;
-        if(basename)*basename=start;
-        if(bytes)*bytes=(uint32_t)n;
-        if(*p=='/' && !*++p)return IFS_FS_INVALID;
+        while(*p&&*p!='/'){if(++length>=4095u)return IFS_FS_INVALID;++p;}
+        size_t n=(size_t)(p-start);
+        if(!n||n>v->name_bytes||(n==1u&&start[0]=='.')||
+           (n==2u&&start[0]=='.'&&start[1]=='.'))return IFS_FS_INVALID;
+        last=start;lastlen=(uint32_t)n;
+        if(*p=='/'){if(++length>=4095u||!*++p)return IFS_FS_INVALID;}
     }
-    return IFS_FS_OK;
+    if(basename)*basename=last;
+    if(bytes)*bytes=lastlen;
+    if(native()->inode(v,1u,inode))return last_read_error!=IFS_FS_OK?last_read_error:IFS_FS_CORRUPT;
+    if(!path[1])return IFS_FS_OK;
+    p=path+1;
+    char *work=NULL;unsigned links=0;int rc=IFS_FS_OK;
+    while(*p){
+        const char *start=p;
+        while(*p&&*p!='/')++p;
+        size_t n=(size_t)(p-start);
+        int slash=*p=='/';
+        if(slash){while(*p=='/')++p;}
+        if(!n||n>v->name_bytes){rc=IFS_FS_INVALID;break;}
+        if((inode->mode&0xf000u)!=IFS_MINIX_MODE_DIRECTORY){rc=IFS_FS_NOT_FOUND;break;}
+        if(n==1u&&start[0]=='.')continue;
+        if(n==2u&&start[0]=='.'&&start[1]=='.'&&inode->inode_number==1u)continue;
+        IfsMinixDirent dent;IfsMinixInode next;
+        int found=native()->lookup(v,inode,start,(uint32_t)n,&dent);
+        if(found){rc=found==1?IFS_FS_NOT_FOUND:last_read_error!=IFS_FS_OK?last_read_error:IFS_FS_CORRUPT;break;}
+        if(native()->inode(v,dent.inode_number,&next)){
+            rc=last_read_error!=IFS_FS_OK?last_read_error:IFS_FS_CORRUPT;break;
+        }
+        if((next.mode&0xf000u)==IFS_MINIX_MODE_SYMLINK){
+            if(nofollow){rc=IFS_FS_ACCESS;break;}
+            if(slash||*p||follow_final){
+                if(++links>40u||!next.size_bytes||next.size_bytes>=4096u){
+                    rc=IFS_FS_INVALID;break;
+                }
+                if(!work){work=session.host.allocate(session.host.context,8192u);
+                    if(!work){rc=IFS_FS_NO_MEMORY;break;}}
+                /* Read the link in the second half, then copy the
+                 * remaining suffix after it before overwriting the
+                 * previous pending path. Neither buffer aliases media. */
+                char *tmp=work+4096;
+                if(native()->read(v,&next,0,tmp,next.size_bytes)){
+                    rc=last_read_error!=IFS_FS_OK?last_read_error:IFS_FS_CORRUPT;break;}
+                if(memchr(tmp,0,next.size_bytes)){rc=IFS_FS_CORRUPT;break;}
+                size_t rest=0;while(p[rest])++rest;
+                size_t extra=slash?1u:0u;
+                if(next.size_bytes+extra+rest>=4096u){rc=IFS_FS_INVALID;break;}
+                size_t used=next.size_bytes;
+                if(slash)tmp[used++]='/';
+                memcpy(tmp+used,p,rest+1u);
+                memcpy(work,tmp,used+rest+1u);
+                p=work;
+                if(*p=='/'){
+                    if(native()->inode(v,1u,inode)){rc=last_read_error!=IFS_FS_OK?last_read_error:IFS_FS_CORRUPT;break;}
+                    while(*p=='/')++p;
+                }
+                continue;
+            }
+        }
+        *inode=next;
+        if(slash&&!*p&&(inode->mode&0xf000u)!=IFS_MINIX_MODE_DIRECTORY){rc=IFS_FS_NOT_FOUND;break;}
+    }
+    if(work)session.host.release(session.host.context,work);
+    return rc;
 }
+static int resolve(const char *path,IfsMinixInode *inode,const char **basename,uint32_t *bytes)
+{return resolve_mode(path,inode,basename,bytes,0,0);}
+static int resolve_follow(const char *path,IfsMinixInode *inode)
+{return resolve_mode(path,inode,NULL,NULL,1,0);}
 static int fill(IfsFsEntryV2 *out,const IfsMinixInode *inode,
                 const char *name,uint32_t bytes)
 {
@@ -386,7 +429,7 @@ static int directory_entry(void *volume,const char *path,uint32_t index,
     int rc;
     if(!live(volume))return IFS_FS_INVALID;
     last_read_error=IFS_FS_OK;
-    rc=resolve(path,&directory,NULL,NULL);
+    rc=resolve_follow(path,&directory);
     if(rc)return rc;
     if((directory.mode&0xf000u)!=IFS_MINIX_MODE_DIRECTORY)
         return IFS_FS_INVALID;
@@ -423,7 +466,7 @@ static int read_file(void *volume,const char *path,uint64_t at,
     int rc;
     if(!live(volume) || (!data && length))return IFS_FS_INVALID;
     last_read_error=IFS_FS_OK;
-    rc=resolve(path,&inode,NULL,NULL);
+    rc=resolve_follow(path,&inode);
     if(rc)return rc;
     if((inode.mode&0xf000u)!=IFS_MINIX_MODE_REGULAR)
         return IFS_FS_INVALID;
@@ -751,7 +794,7 @@ static int mut_parent(const char *path,IfsMinixInode *dir,const char **name)
     if(!prefix){parent[0]='/';parent[1]=0;}
     else{memcpy(parent,path,prefix);parent[prefix]=0;}
     last_read_error=IFS_FS_OK;
-    int rc=resolve(parent,dir,NULL,NULL);if(rc)return rc;
+    int rc=resolve_follow(parent,dir);if(rc)return rc;
     return (dir->mode&0xf000u)==IFS_MINIX_MODE_DIRECTORY?IFS_FS_OK:IFS_FS_NOT_FOUND;
 }
 /* Use exact native directory records, preserving the short-name variants.
@@ -867,7 +910,7 @@ static int write_file(void *volume,const char *path,uint64_t at,const void *data
     int rc=mut_allowed(volume);if(rc)return rc;
     if(!data&&length)return IFS_FS_INVALID;
     IfsMinixInode inode;last_read_error=IFS_FS_OK;
-    rc=resolve(path,&inode,NULL,NULL);if(rc)return rc;
+    rc=resolve_follow(path,&inode);if(rc)return rc;
     if((inode.mode&0xf000u)!=IFS_MINIX_MODE_REGULAR)return IFS_FS_INVALID;
     if(!length)return IFS_FS_OK;
     Mutation *t=mut_begin();if(!t)return IFS_FS_NO_MEMORY;
@@ -881,7 +924,7 @@ static int truncate_file(void *volume,const char *path,uint64_t length)
 {
     int rc=mut_allowed(volume);if(rc)return rc;
     IfsMinixInode inode;last_read_error=IFS_FS_OK;
-    rc=resolve(path,&inode,NULL,NULL);if(rc)return rc;
+    rc=resolve_follow(path,&inode);if(rc)return rc;
     if((inode.mode&0xf000u)!=IFS_MINIX_MODE_REGULAR)return IFS_FS_INVALID;
     Mutation *t=mut_begin();if(!t)return IFS_FS_NO_MEMORY;
     MutPatch *p;uint8_t *raw;

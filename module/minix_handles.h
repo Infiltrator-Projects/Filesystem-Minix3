@@ -30,10 +30,10 @@ static int mh_open(void *v,const char *path,uint32_t flags,void **out)
     if(flags&IFS_FS_OPEN_WRITE){rc=mut_allowed(v);if(rc)return rc;}
     MinixHandle *h=mh_new();if(!h)return IFS_FS_NO_MEMORY;
     IfsMinixInode n;last_read_error=IFS_FS_OK;
-    rc=resolve(path,&n,NULL,NULL);
+    rc=resolve_mode(path,&n,NULL,NULL,1,(flags&IFS_FS_OPEN_NOFOLLOW)!=0);
     if(rc==IFS_FS_NOT_FOUND&&(flags&IFS_FS_OPEN_CREATE)){
         rc=create_node(v,path,IFS_FS_ENTRY_FILE,NULL);
-        if(!rc)rc=resolve(path,&n,NULL,NULL);
+        if(!rc)rc=resolve_mode(path,&n,NULL,NULL,1,(flags&IFS_FS_OPEN_NOFOLLOW)!=0);
     }else if(!rc&&(flags&IFS_FS_OPEN_EXCLUSIVE))rc=IFS_FS_EXISTS;
     if(!rc&&(n.mode&0xf000u)!=IFS_MINIX_MODE_REGULAR)rc=IFS_FS_INVALID;
     if(!rc&&(flags&IFS_FS_OPEN_TRUNCATE))rc=truncate_file(v,path,0);
@@ -46,7 +46,7 @@ static int mh_open_dir(void *v,const char *path,void **out)
     *out=NULL;
     if(!live(v))return IFS_FS_INVALID;
     IfsMinixInode n;last_read_error=IFS_FS_OK;
-    int rc=resolve(path,&n,NULL,NULL);if(rc)return rc;
+    int rc=resolve_follow(path,&n);if(rc)return rc;
     if((n.mode&0xf000u)!=IFS_MINIX_MODE_DIRECTORY)return IFS_FS_INVALID;
     MinixHandle *h=mh_new();if(!h)return IFS_FS_NO_MEMORY;
     return mh_publish(h,out,n.inode_number,0,1);

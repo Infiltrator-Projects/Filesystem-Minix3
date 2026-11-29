@@ -451,8 +451,17 @@ static int run_variant(uint32_t version, uint32_t name_bytes)
             char target[64];uint32_t used=0;
             if(meta->readlink(opened,"/LINK",target,sizeof(target),&used)!=IFS_FS_OK ||
                strcmp(target,"/HELLO.TXT") || used!=9u+1u ||
+               core->read(opened,"/LINK",0,bytes,1)!=IFS_FS_OK||bytes[0]!='A' ||
                core->remove(opened,"/LINK")!=IFS_FS_OK)
                 return fail("native Minix symlink or reclamation failed");
+            const IfsFsHandlesV2 *fh=(const void*)ifs_fs_group_v2(common,IFS_FS_GROUP_HANDLES);
+            void *link_handle=NULL;
+            if(meta->symlink(opened,"/REL","./HELLO.TXT")!=IFS_FS_OK||
+               fh->open(opened,"/REL",IFS_FS_OPEN_READ|IFS_FS_OPEN_NOFOLLOW,&link_handle)!=IFS_FS_ACCESS||
+               fh->open(opened,"/REL",IFS_FS_OPEN_READ,&link_handle)!=IFS_FS_OK||
+               fh->close(opened,link_handle)!=IFS_FS_OK||
+               core->remove(opened,"/REL")!=IFS_FS_OK)
+                return fail("native Minix relative symlink or NOFOLLOW");
         }
         if(core->write(opened,"/HELLO.TXT",9u*BS+6u,"X",1u)!=IFS_FS_OK ||
            core->read(opened,"/HELLO.TXT",9u*BS+5u,bytes,2u)!=IFS_FS_OK ||
