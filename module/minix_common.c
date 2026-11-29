@@ -41,6 +41,19 @@ static struct {
     uint64_t mount_recovered;
 } session;
 #if !defined(IFS_MINIX_FIRMWARE_BUILD)
+typedef struct MinixHandle {
+    struct MinixHandle *next;
+    uintptr_t token;
+    uint32_t inode,flags,index;
+    int directory;
+} MinixHandle;
+static MinixHandle *handles;
+static uintptr_t handle_generation;
+static int inode_open(uint32_t id)
+{
+    for(MinixHandle *h=handles;h;h=h->next)if(h->inode==id)return 1;
+    return 0;
+}
 static int mr_mount(void);
 static void mr_drop_plan(void);
 #endif
@@ -238,6 +251,7 @@ static int unmount_volume(void *volume)
 {
     if(!live(volume))return IFS_FS_INVALID;
 #if !defined(IFS_MINIX_FIRMWARE_BUILD)
+    if(handles)return IFS_FS_BUSY;
     mr_drop_plan();
 #endif
     session.active=0u;
@@ -788,18 +802,26 @@ static int mut_empty(const IfsMinixInode *dir)
         if(strcmp(e.name,".")&&strcmp(e.name,".."))return IFS_FS_ACCESS;
     }
 }
+static int mut_reclaim(Mutation *t,IfsMinixInode *node,uint8_t *raw)
+{
+    unsigned type=node->mode&0xf000u;
+    if(type==IFS_MINIX_MODE_DIRECTORY||type==IFS_MINIX_MODE_REGULAR||type==IFS_MINIX_MODE_SYMLINK){
+        int rc=mut_resize(t,raw,0);if(rc)return rc;
+    }
+    int used=0,rc=mut_bit(t,0,node->inode_number,-1,&used);
+    if(rc||!used)return rc?rc:IFS_FS_CORRUPT;
+    memset(raw,0,session.media.inode_bytes);return IFS_FS_OK;
+}
 static int mut_drop(Mutation *t,IfsMinixInode *node,uint8_t *parent)
 {
     MutPatch *p;uint8_t *raw;int rc=mut_inode(t,node->inode_number,&p,&raw);if(rc)return rc;
     unsigned links=mut_links(raw);int directory=(node->mode&0xf000u)==IFS_MINIX_MODE_DIRECTORY;
     if(!links||(directory&&links!=2u))return IFS_FS_CORRUPT;
     if(directory||links==1u){
-        unsigned type=node->mode&0xf000u;
-        if(type==IFS_MINIX_MODE_DIRECTORY||type==IFS_MINIX_MODE_REGULAR||type==IFS_MINIX_MODE_SYMLINK){
-            rc=mut_resize(t,raw,0);if(rc)return rc;
-        }
-        int used=0;rc=mut_bit(t,0,node->inode_number,-1,&used);if(rc||!used)return rc?rc:IFS_FS_CORRUPT;
-        memset(raw,0,session.media.inode_bytes);
+        /* Keep the native inode and its allocations alive until its
+         * last open handle closes; rename never changes handle identity. */
+        if(inode_open(node->inode_number)){mut_setlinks(raw,0);mut_time(raw);}
+        else{rc=mut_reclaim(t,node,raw);if(rc)return rc;}
         if(directory){unsigned n=mut_links(parent);if(n<=2)return IFS_FS_CORRUPT;mut_setlinks(parent,n-1);}
     }else{mut_setlinks(raw,links-1u);mut_time(raw);}
     p->dirty=1;return IFS_FS_OK;
@@ -1026,6 +1048,7 @@ static int guarded_map_file(void *volume,const char *path,uint64_t first,
 }
 
 #if !defined(IFS_MINIX_FIRMWARE_BUILD)
+#include "minix_handles.h"
 #include "minix_check.h"
 #include "minix_relocation.h"
 /* Walk a verified native bitmap, including bytes outside the data heap. */
@@ -1445,6 +1468,7 @@ static const IfsFsGroupHeaderV2 *query_group(
     if(id==IFS_FS_GROUP_DEFRAG)return &defrag_map_ops.header;
 #if !defined(IFS_MINIX_FIRMWARE_BUILD)
     if(id==IFS_FS_GROUP_ALLOCATION)return &allocation_group.header;
+    if(id==IFS_FS_GROUP_HANDLES)return &handles_ops.header;
 #endif
     if(id==IFS_FS_GROUP_METADATA)return &metadata_ops.header;
     return NULL;
@@ -1462,7 +1486,7 @@ static const IfsFsModuleApiV2 api={
         IFS_FS_GROUP_BIT(IFS_FS_GROUP_VOLUME)|
         IFS_FS_GROUP_BIT(IFS_FS_GROUP_DEFRAG)|
 #if !defined(IFS_MINIX_FIRMWARE_BUILD)
-        IFS_FS_GROUP_BIT(IFS_FS_GROUP_ALLOCATION)|
+        IFS_FS_GROUP_BIT(IFS_FS_GROUP_ALLOCATION)|IFS_FS_GROUP_BIT(IFS_FS_GROUP_HANDLES)|
 #endif
         IFS_FS_GROUP_BIT(IFS_FS_GROUP_METADATA),query_group
 };

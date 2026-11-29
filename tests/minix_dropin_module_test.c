@@ -234,7 +234,7 @@ static int run_variant(uint32_t version, uint32_t name_bytes)
            common->group_mask!=(IFS_FS_GROUP_BIT(IFS_FS_GROUP_CORE)|
                                  IFS_FS_GROUP_BIT(IFS_FS_GROUP_VOLUME)|
                                  IFS_FS_GROUP_BIT(IFS_FS_GROUP_DEFRAG)|
-                                 IFS_FS_GROUP_BIT(IFS_FS_GROUP_ALLOCATION)|
+                                 IFS_FS_GROUP_BIT(IFS_FS_GROUP_ALLOCATION)|IFS_FS_GROUP_BIT(IFS_FS_GROUP_HANDLES)|
                                  IFS_FS_GROUP_BIT(IFS_FS_GROUP_METADATA)) ||
            (common->runtime_profiles & IFS_FS_PROFILE_KERNEL))
             return fail("strict Common V2 ABI or host invalid");
@@ -419,6 +419,19 @@ static int run_variant(uint32_t version, uint32_t name_bytes)
                       bytes,7u)!=IFS_FS_OK ||
            memcmp(bytes,"wXYZfoo",7u))
             return fail("Strict V2 bounded native write/read mismatch");
+        {
+            const IfsFsHandlesV2 *fh=(const void*)ifs_fs_group_v2(common,IFS_FS_GROUP_HANDLES);
+            void *file_handle=NULL;uint32_t done=0;
+            if(!fh||fh->open(opened,"/OPEN",IFS_FS_OPEN_CREATE|IFS_FS_OPEN_READ|IFS_FS_OPEN_WRITE,&file_handle)!=IFS_FS_OK ||
+               fh->pwrite(opened,file_handle,0,"OPEN",4,&done)!=IFS_FS_OK || done!=4 ||
+               core->rename(opened,"/OPEN","/RENAMED")!=IFS_FS_OK ||
+               core->remove(opened,"/RENAMED")!=IFS_FS_OK ||
+               core->unmount(opened)!=IFS_FS_BUSY ||
+               fh->pread(opened,file_handle,0,bytes,4,&done)!=IFS_FS_OK || done!=4 || memcmp(bytes,"OPEN",4) ||
+               fh->close(opened,file_handle)!=IFS_FS_OK ||
+               fh->pread(opened,file_handle,0,bytes,4,&done)!=IFS_FS_INVALID)
+                return fail("native open-inode identity and deferred unlink");
+        }
         /* Native V1/V2/V3 use distinct inode, directory and pointer
          * layouts. Exercise namespace and reclamation on each fixture. */
         if(core->create(opened,"/DIR",IFS_FS_ENTRY_DIRECTORY)!=IFS_FS_OK ||
