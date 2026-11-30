@@ -112,6 +112,7 @@ jobs:
           tag="v$version"
           # Never replace an immutable tag or publish from another source commit.
           test "$(git rev-parse HEAD)" = "$(git ls-remote origin refs/heads/main | cut -f1)"
+          bash scripts/normalize-v1-release.sh
           if gh release view "$tag" --json tagName >/dev/null 2>&1; then
             tag_sha="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --jq '.object.sha')"
             tag_type="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --jq '.object.type')"
@@ -128,7 +129,7 @@ jobs:
           fi
           (cd dist && sha256sum -- *.deb *.run > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
           if ! gh release view "$tag" --json tagName >/dev/null 2>&1; then
-            gh release create "$tag" dist/*.deb dist/*.run \
+            gh release create "$tag" dist/*.deb dist/*.run --latest \
               --target "$GITHUB_SHA" \
               --title "Common V2-only MINIX filesystem $version" \
               --notes "Verified Common V2 hosted and freestanding filesystem reader, self-contained Common V2 ELF, real native filesystem media and freestanding reader validation. One MINIX3.so provides the canonical engine in both profiles. Includes Debian package and CPU-native source RUN. No filesystem-specific Linux kernel driver is delivered."
