@@ -106,14 +106,17 @@ static int probe(const IfsFsHostRuntimeV2 *h,uint32_t *variant)
     if(rc!=IFS_FS_OK)return rc;
     legacy_magic=(uint16_t)(superblock[16] | ((uint16_t)superblock[17]<<8));
     v3_magic=(uint16_t)(superblock[24] | ((uint16_t)superblock[25]<<8));
-    if(legacy_magic!=0x137fu && legacy_magic!=0x138fu &&
-       legacy_magic!=0x2468u && legacy_magic!=0x2478u &&
+    /* This independent provider owns V3 only. Legacy formats must be
+     * dispatched to their independently named providers. */
+    if(legacy_magic==0x137fu || legacy_magic==0x138fu ||
+       legacy_magic==0x2468u || legacy_magic==0x2478u ||
        v3_magic!=0x4d5au)
         return IFS_FS_NOT_FOUND;
     io=minix_io(h);
     last_read_error=IFS_FS_OK;
     if(native()->mount(&media,&io)!=0)
         return last_read_error!=IFS_FS_OK?last_read_error:IFS_FS_CORRUPT;
+    if(media.version!=3u)return IFS_FS_NOT_FOUND;
     *variant=media.version;
     return IFS_FS_OK;
 }
@@ -1232,9 +1235,9 @@ static int format_v3(const IfsFsHostRuntimeV2 *h,uint32_t variant,
      * 1/2 are the native 30-byte-name V1/V2 variants; 4/5 select their
      * original 14-byte directory records. The probe still reports the
      * disk version, not the formatter selector. No native label exists. */
-    if(variant>5u||flags||(variant&&label&&*label))return IFS_FS_UNSUPPORTED;
-    unsigned version=variant==0u?3u:variant==4u?1u:variant==5u?2u:variant;
-    unsigned short_names=variant==4u||variant==5u;
+    if((variant!=0u&&variant!=3u)||flags||(variant&&label&&*label))return IFS_FS_UNSUPPORTED;
+    const unsigned version=3u;
+    const unsigned short_names=0u;
     const uint32_t bs=version==3u&&h->logical_sector_bytes>1024u?
                       h->logical_sector_bytes:1024u;
     const unsigned inode_bytes=version==1u?32u:64u;
@@ -1532,9 +1535,9 @@ static const IfsFsGroupHeaderV2 *query_group(
     return NULL;
 }
 __attribute__((used,section(".ifsmeta")))
-static const char identity[]="IFS-MODULE:minix:common2";
+static const char identity[]="IFS-MODULE:minix3:common2";
 static const IfsFsModuleApiV2 api={
-    IFS_FS_COMMON_ABI_V2,sizeof(IfsFsModuleApiV2),"minix",
+    IFS_FS_COMMON_ABI_V2,sizeof(IfsFsModuleApiV2),"minix3",
 #if defined(IFS_MINIX_FIRMWARE_BUILD)
     IFS_FS_PROFILE_FREESTANDING|IFS_FS_PROFILE_FIRMWARE,
 #else

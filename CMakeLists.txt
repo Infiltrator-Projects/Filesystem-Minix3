@@ -18,7 +18,7 @@ set_property(DIRECTORY "${infiltratr_common_SOURCE_DIR}" PROPERTY EXCLUDE_FROM_A
 # The independent firmware profile compiles the same Minix V1/V2/V3
 # native disk reader and Common V2 callbacks as the hosted package.
 set(MINIX_FIRMWARE_DIR "${CMAKE_CURRENT_BINARY_DIR}/firmware")
-set(MINIX_FIRMWARE_ELF "${MINIX_FIRMWARE_DIR}/MINIX.so")
+set(MINIX_FIRMWARE_ELF "${MINIX_FIRMWARE_DIR}/MINIX3.so")
 add_custom_command(OUTPUT "${MINIX_FIRMWARE_ELF}"
  COMMAND "${CMAKE_COMMAND}" -S "${CMAKE_CURRENT_SOURCE_DIR}/module/firmware"
   -B "${MINIX_FIRMWARE_DIR}" -DCMAKE_BUILD_TYPE=Release
@@ -38,7 +38,7 @@ add_library(minix-driver SHARED
  module/minix_common.c)
 set_source_files_properties(native/minix_worker.c PROPERTIES COMPILE_DEFINITIONS "main=ifs_minix_worker_main")
 set_source_files_properties(fixtures/minix_codec.c PROPERTIES COMPILE_DEFINITIONS "ldtm_raw_minix=ifs_minix_raw_fixture")
-set_target_properties(minix-driver PROPERTIES PREFIX "" OUTPUT_NAME "MINIX" SUFFIX ".so")
+set_target_properties(minix-driver PROPERTIES PREFIX "" OUTPUT_NAME "MINIX3" SUFFIX ".so")
 add_dependencies(minix-driver minix-firmware-elf)
 set_property(TARGET minix-driver APPEND PROPERTY LINK_DEPENDS "${MINIX_FIRMWARE_ELF}")
 add_custom_command(TARGET minix-driver POST_BUILD
@@ -82,4 +82,4 @@ endif()
 install(TARGETS minix-driver LIBRARY DESTINATION /System/Filesystems)
 # Runtime payload: one filesystem shared object and its single PDF manual.
 install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/docs/Minix.pdf"
-        DESTINATION /System/Resources/Documentation RENAME Filesystem-Minix.pdf)
+        DESTINATION /System/Resources/Documentation RENAME Filesystem-Minix3.pdf)

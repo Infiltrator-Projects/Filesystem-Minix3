@@ -56,12 +56,12 @@ jobs:
           work=$(mktemp -d)
           trap 'rm -rf "$work"' EXIT
           mkdir -p "$work/include/infiltratr" "$work/portable"
-          curl -fsSL https://raw.githubusercontent.com/Infiltrator-Projects/Libraries/965e5d191a6f7d078f5d07218dbaabfb00fa1a20/include/infiltratr/filesystem_module_v2.h -o "$work/include/infiltratr/filesystem_module_v2.h"
+          curl -fsSL https://raw.githubusercontent.com/Infiltrator-Projects/Libraries/30bc8e5673d41359d55ed397e96f8a686607c965/include/infiltratr/filesystem_module_v2.h -o "$work/include/infiltratr/filesystem_module_v2.h"
           cc -std=c11 -O2 -Wall -Wextra -Wpedantic -Werror -I"$work/include" tests/test_corpus.c -ldl -o "$work/corpus"
           dpkg-deb -x dist/*.deb "$work/portable"
           for root in "$work/portable" "$RUNNER_TEMP/installed"; do
             for sector in 512 4096; do
-              "$work/corpus" "$root/System/Filesystems/MINIX.so" "$work/media.img" "$sector"
+              "$work/corpus" "$root/System/Filesystems/MINIX3.so" "$work/media.img" "$sector"
               if [ "$sector" = 512 ]; then
                 # util-linux fsck.minix checks conventional 1 KiB Minix media.
                 fsck.minix -f "$work/media.img"
@@ -99,9 +99,9 @@ jobs:
           mkdir -p "$RUNNER_TEMP/extracted"
           dpkg-deb -x dist/*.deb "$RUNNER_TEMP/extracted"
           test "$(find "$RUNNER_TEMP/extracted" -type f | wc -l)" = 2
-          test -s "$RUNNER_TEMP/extracted/System/Filesystems/MINIX.so"
-          bash tests/check-freestanding-v2.sh "$RUNNER_TEMP/extracted/System/Filesystems/MINIX.so"
-          test -s "$RUNNER_TEMP/extracted/System/Resources/Documentation/Filesystem-Minix.pdf"
+          test -s "$RUNNER_TEMP/extracted/System/Filesystems/MINIX3.so"
+          bash tests/check-freestanding-v2.sh "$RUNNER_TEMP/extracted/System/Filesystems/MINIX3.so"
+          test -s "$RUNNER_TEMP/extracted/System/Resources/Documentation/Filesystem-Minix3.pdf"
           test "$(find "$RUNNER_TEMP/extracted" -name '*.ko' | wc -l)" = 0
       - name: Publish and verify new immutable MINIX V2-only release
         env:
@@ -131,7 +131,7 @@ jobs:
             gh release create "$tag" dist/*.deb dist/*.run \
               --target "$GITHUB_SHA" \
               --title "Common V2-only MINIX filesystem $version" \
-              --notes "Verified Common V2 hosted and freestanding filesystem reader, self-contained Common V2 ELF, real native filesystem media and freestanding reader validation. One MINIX.so provides the canonical engine in both profiles. Includes Debian package and CPU-native source RUN. No filesystem-specific Linux kernel driver is delivered."
+              --notes "Verified Common V2 hosted and freestanding filesystem reader, self-contained Common V2 ELF, real native filesystem media and freestanding reader validation. One MINIX3.so provides the canonical engine in both profiles. Includes Debian package and CPU-native source RUN. No filesystem-specific Linux kernel driver is delivered."
           fi
           remote="$RUNNER_TEMP/MINIX-release-check"
           mkdir -p "$remote"

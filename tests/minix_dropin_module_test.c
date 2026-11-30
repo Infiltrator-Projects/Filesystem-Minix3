@@ -230,7 +230,7 @@ static int run_variant(uint32_t version, uint32_t name_bytes)
         name_info.name=filename;
         name_info.name_capacity=sizeof(filename);
         if(!ifs_fs_host_v2_valid(&host) ||
-           !ifs_fs_api_v2_valid(common,"minix") ||
+           !ifs_fs_api_v2_valid(common,"minix3") ||
            common->group_mask!=(IFS_FS_GROUP_BIT(IFS_FS_GROUP_CORE)|
                                  IFS_FS_GROUP_BIT(IFS_FS_GROUP_VOLUME)|
                                  IFS_FS_GROUP_BIT(IFS_FS_GROUP_DEFRAG)|
@@ -249,6 +249,11 @@ static int run_variant(uint32_t version, uint32_t name_bytes)
            !defrag_map->plan || !defrag_map->execute || !defrag_map->verify ||
            !defrag_map->recover || !defrag_map->release_plan)
             return fail("Missing strict V2 functionality or false capability");
+        if(version!=3u){
+            if(core->probe(&host,&detected)!=IFS_FS_NOT_FOUND || detected ||
+               core->mount(&host,&opened,&volume_info)!=IFS_FS_NOT_FOUND || opened)
+                return fail("MINIX3 claimed an independently assigned legacy signature");
+        }else{
         /* A true host transport failure is not a missing filesystem.
          * The failed 512-byte transfer must propagate through V2. */
         fail_read_at=1024u;
@@ -489,6 +494,7 @@ static int run_variant(uint32_t version, uint32_t name_bytes)
            core->unmount(opened)!=IFS_FS_OK)
             return fail("4Kn Common V2 byte offset access failed");
         common_sector=512u;
+        }
     }
 #endif
     if (api->read(&volume, &file, 7u*BS-3u, bytes, 7u) != 0 ||
@@ -759,35 +765,10 @@ static int test_format(void)
         }
         for(uint32_t sel=1u;sel<=5u;++sel){
             if(sel==3u)continue;
-            uint32_t detected=0u,version=sel>=4u?sel-3u:sel;
-            IfsFsVolumeInfoV2 legacy={.structure_bytes=sizeof legacy};
-            void *legacy_mount=NULL;
-            if(vol->format(&h,sel,NULL,0u)!=IFS_FS_OK ||
-               core->probe(&h,&detected)!=IFS_FS_OK || detected!=version ||
-               core->mount(&h,&legacy_mount,&legacy)!=IFS_FS_OK ||
-               legacy.max_name_bytes!=(sel>=4u?14u:30u) ||
-               core->create(legacy_mount,"/DIR",IFS_FS_ENTRY_DIRECTORY)!=IFS_FS_OK ||
-               core->create(legacy_mount,"/DIR/X",IFS_FS_ENTRY_FILE)!=IFS_FS_OK ||
-               core->write(legacy_mount,"/DIR/X",1025u,"X",1u)!=IFS_FS_OK)
-                return fail("native Minix legacy format/mutation");
-            {
-                uint64_t errors=99;
-                if(!vol->check||!vol->repair||vol->check(legacy_mount,0,&errors)!=IFS_FS_OK||errors)
-                    return fail("native legacy integrity check");
-                /* Simulate loss of the directory name only, leaving its
-                 * native inode, child and zone ownership intact. */
-                uint32_t first=(uint32_t)disk[BS+8]|(uint32_t)disk[BS+9]<<8;
-                uint32_t stride=sel>=4u?16u:32u;
-                memset(disk+first*BS+2*stride,0,stride);
-                if(vol->check(legacy_mount,0,&errors)!=IFS_FS_OK||!errors ||
-                   vol->repair(legacy_mount,0,&errors)!=IFS_FS_OK||!errors ||
-                   vol->check(legacy_mount,0,&errors)!=IFS_FS_OK||errors)
-                    return fail("native legacy orphan subtree recovery");
-                uint8_t byte=0;
-                if(core->read(legacy_mount,"/lost00000002/X",1025,&byte,1)!=IFS_FS_OK||byte!='X')
-                    return fail("orphan subtree lost data");
-            }
-            if(core->unmount(legacy_mount)!=IFS_FS_OK)return fail("legacy unmount");
+            unsigned before=writes,old_flush=flushes;
+            if(vol->format(&h,sel,NULL,0u)!=IFS_FS_UNSUPPORTED ||
+               writes!=before || flushes!=old_flush)
+                return fail("MINIX3 formatted another provider's native signature");
         }
         if(vol->format(&h,3u,NULL,0u)!=IFS_FS_OK || flushes<3u)
             return fail("V3 format or publication");

@@ -54,7 +54,7 @@ int main(int argc,char **argv)
     void *lib=dlopen(argv[1],RTLD_NOW|RTLD_LOCAL);CHECK(lib);
     void *sym=dlsym(lib,IFS_FS_COMMON_EXPORT_V2);CHECK(sym);
     IfsFsModuleApiEntryV2 entry=NULL;memcpy(&entry,&sym,sizeof(entry));
-    const IfsFsModuleApiV2 *api=entry();CHECK(ifs_fs_api_v2_valid(api,"minix"));
+    const IfsFsModuleApiV2 *api=entry();CHECK(ifs_fs_api_v2_valid(api,"minix3"));
     const IfsFsCoreOpsV2 *core=(const void*)ifs_fs_group_v2(api,IFS_FS_GROUP_CORE);
     const IfsFsVolumeOpsV2 *vol=(const void*)ifs_fs_group_v2(api,IFS_FS_GROUP_VOLUME);
     const IfsFsDefragOpsV2 *map=(const void*)ifs_fs_group_v2(api,IFS_FS_GROUP_DEFRAG);

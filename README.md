@@ -1,10 +1,10 @@
 # Filesystem-Minix3
 
-> **Current repository boundary — MINIX filesystem version 3.** The intended independent provider is the V3 format (magic `0x4D5A`, 64-byte inode records, 32-bit directory inode numbers and 60-byte names). V1 and V2, including their short/long filename modes, belong to [Filesystem-Minix1](https://github.com/Infiltrator-Projects/Filesystem-Minix1) and [Filesystem-Minix2](https://github.com/Infiltrator-Projects/Filesystem-Minix2). The source presently retains the combined V1/V2/V3 implementation and legacy `minix` / `MINIX.so` identity. Code, package and Common V2 identity separation are outstanding; earlier combined-provider completion and qualification records are historical evidence, not proof of a separated V3 provider. Native V3 geometry remains a mode within this repository.
+> **Current repository boundary — MINIX filesystem version 3.** The production Common V2 identity is `minix3`, installed as `MINIX3.so`. Probe, mount and format reject independently assigned V1/V2 signatures and selectors. The inherited private parser and historical regressions retain shared source provenance; neither is exported as a separate ABI. Earlier combined-provider qualification and release evidence is historical, not a release of the new identity.
 
 ## 1. Purpose and format scope
 
-Minix filesystem; variants are selected from native disk signatures. This repository owns the format-specific implementation of `MINIX.so` for InfiltratorOS.
+MINIX V3 filesystem; its native geometry is selected from the V3 disk signature. This repository owns the format-specific implementation of `MINIX3.so` for InfiltratorOS.
 
 ## 2. On-disk architecture and invariants
 
@@ -12,19 +12,19 @@ Superblock geometry, inode and zone bitmaps and direct/indirect zone mappings ar
 
 ## 3. Common V2 implementation and capabilities
 
-The hosted descriptor exposes the native core namespace, file data and truncation operations, inode-based handles, directory cursors, metadata and links, native format for all five signatures, allocation mapping, defragmentation, checking and unambiguous repair. Writable operations check exclusive durable host access. The canonical entry point is `infiltrator_filesystem_api_v2`. Consumers must negotiate the actual profile and operation masks and use bounded, partition-relative host I/O. A source-level callback does not by itself establish that every format variant or host profile is qualified.
+The hosted descriptor exposes the native core namespace, file data and truncation operations, inode-based handles, directory cursors, metadata and links, native V3 format, allocation mapping, defragmentation, checking and unambiguous repair. Writable operations check exclusive durable host access. The canonical entry point is `infiltrator_filesystem_api_v2`. Consumers must negotiate the actual profile and operation masks and use bounded, partition-relative host I/O. A source-level callback does not by itself establish that every format variant or host profile is qualified.
 
 ## 4. Integrity, mutation, allocation and recovery
 
-V1/V2 use 14- or 30-byte names and V3 uses 60-byte names. Native sparse writes, truncation, rename replacement, links, metadata, special nodes, inode-based handles and directory operations are implemented. Repair reconstructs reachable ownership and link counts and reconnects disconnected valid subtrees. Ambiguous crosslinks and cycles are refused rather than destructively guessed. Native ordered relocation on foreign media preserves the original boot area; the pre-existing private redo record is used only on provider-formatted V3 media that already declare it. For destructive operations, require the applicable exclusive writable host, durability contract and format-specific validation. Never silently substitute a kernel or FUSE driver or treat a rejected or unavailable operation as success. Preserve original disk-format semantics; relocation and recovery are separate from ordinary file I/O.
+V3 uses 60-byte names; V1/V2 signatures are rejected by the public provider. Native sparse writes, truncation, rename replacement, links, metadata, special nodes, inode-based handles and directory operations are implemented. Repair reconstructs reachable ownership and link counts and reconnects disconnected valid subtrees. Ambiguous crosslinks and cycles are refused rather than destructively guessed. Native ordered relocation on foreign media preserves the original boot area; the pre-existing private redo record is used only on provider-formatted V3 media that already declare it. For destructive operations, require the applicable exclusive writable host, durability contract and format-specific validation. Never silently substitute a kernel or FUSE driver or treat a rejected or unavailable operation as success. Preserve original disk-format semantics; relocation and recovery are separate from ordinary file I/O.
 
 ## 5. Build, installation and release
 
-The target installation is `/System/Filesystems/MINIX.so` and `/System/Resources/Documentation/Filesystem-Minix.pdf`. The project release policy is a portable amd64 DEB and a CPU-native source-first RUN, with GitHub's automatic source archive; do not treat this policy statement as verification of the current installer payload. The release workflow is the authoritative executable build and package specification. Historical adapters and test artifacts are not additional production filesystem authorities.
+The target installation is `/System/Filesystems/MINIX3.so` and `/System/Resources/Documentation/Filesystem-Minix3.pdf`. The project release policy is a portable amd64 DEB and a CPU-native source-first RUN, with GitHub's automatic source archive; do not treat this policy statement as verification of the current installer payload. The release workflow is the authoritative executable build and package specification. Historical adapters and test artifacts are not additional production filesystem authorities.
 
 ## 6. Qualification and limitations
 
-[Recorded qualification workflow](https://github.com/Infiltrator-Projects/Filesystem-Minix/actions/runs/45528280751) · [Current workflows](https://github.com/Infiltrator-Projects/Filesystem-Minix/actions?query=branch%3Amain). A successful workflow establishes the tested scope only, not complete original-format parity, physical-media crash safety, or production BOOT/kernel integration. Use disposable images for destructive qualification.
+[Recorded qualification workflow](https://github.com/Infiltrator-Projects/Filesystem-Minix/actions/runs/45528280751) · [Current workflows](https://github.com/Infiltrator-Projects/Filesystem-Minix3/actions?query=branch%3Amain). A successful workflow establishes the tested scope only, not complete original-format parity, physical-media crash safety, or production BOOT/kernel integration. Use disposable images for destructive qualification.
 
 ## 7. Technical references and provenance
 

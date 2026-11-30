@@ -25,11 +25,11 @@ jobs:
         run: |
           set -euo pipefail
           DESTDIR="$RUNNER_TEMP/stage" cmake --install build/firmware-ci
-          module="$RUNNER_TEMP/stage/System/Filesystems/MINIX.so"
+          module="$RUNNER_TEMP/stage/System/Filesystems/MINIX3.so"
           test -s "$module"
-          cmp "$module" build/firmware-ci/MINIX.so
+          cmp "$module" build/firmware-ci/MINIX3.so
           bash tests/check-freestanding-v2.sh "$module"
           objcopy --dump-section ".infiltrator_boot=$RUNNER_TEMP/firmware.so" \
             "$module" "$RUNNER_TEMP/carrier.so"
-          cmp "$RUNNER_TEMP/firmware.so" build/firmware-ci/firmware/MINIX.so
+          cmp "$RUNNER_TEMP/firmware.so" build/firmware-ci/firmware/MINIX3.so
           echo MINIX_V2_EMBEDDED_READER_AND_MEDIA_PASS

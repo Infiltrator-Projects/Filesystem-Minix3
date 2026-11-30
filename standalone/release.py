@@ -105,7 +105,7 @@ command -v python3 >/dev/null 2>&1 || { echo "python3 is required by the existin
 temp=$(mktemp -d)
 trap 'rm -rf -- "$temp"' EXIT HUP INT TERM
 git init -q "$temp/source"
-git -C "$temp/source" fetch --quiet --depth=1 https://github.com/Infiltrator-Projects/Filesystem-Minix.git __REVISION__
+git -C "$temp/source" fetch --quiet --depth=1 https://github.com/Infiltrator-Projects/Filesystem-Minix3.git __REVISION__
 git -C "$temp/source" checkout --quiet --detach FETCH_HEAD
 test "$(git -C "$temp/source" rev-parse HEAD)" = '__REVISION__'
 python3 "$temp/source/standalone/release.py" install "$@"

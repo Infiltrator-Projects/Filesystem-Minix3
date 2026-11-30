@@ -10,7 +10,7 @@ add_library(minix-boot MODULE
  ../../native/filesystems/minix/module/minix_module.c
  runtime.c)
 set_target_properties(minix-boot PROPERTIES
- PREFIX "" OUTPUT_NAME "MINIX" SUFFIX ".so" C_VISIBILITY_PRESET hidden)
+ PREFIX "" OUTPUT_NAME "MINIX3" SUFFIX ".so" C_VISIBILITY_PRESET hidden)
 target_compile_features(minix-boot PRIVATE c_std_11)
 target_include_directories(minix-boot PRIVATE "${COMMON_INCLUDE_DIR}")
 target_compile_definitions(minix-boot PRIVATE IFS_MINIX_FIRMWARE_BUILD=1)
