@@ -790,6 +790,27 @@ static int test_format(void)
            core->unmount(m)!=IFS_FS_OK)return fail("formatted root validation");
         if(vol->format(&h,0u,"LD_MINIX",0u)!=IFS_FS_OK ||
            core->mount(&h,&m,&info)!=IFS_FS_OK)return fail("default format");
+        /* Exercise the last original double-indirect byte and reject the
+         * first triple-indirect byte. The sparse fixture needs only three
+         * allocated zones, not a disk as large as the logical file. */
+        {
+            const uint64_t max=(7ull+256u+256u*256u)*1024u;
+            const uint8_t *maxfield=disk+BS+16u;
+            uint32_t native_max=(uint32_t)maxfield[0]|(uint32_t)maxfield[1]<<8|
+                (uint32_t)maxfield[2]<<16|(uint32_t)maxfield[3]<<24;
+            if(native_max!=max)return fail("original MINIX maximum-file-size field");
+            uint8_t byte=0;
+            if(core->create(m,"/LIMIT",IFS_FS_ENTRY_FILE)!=IFS_FS_OK ||
+               core->write(m,"/LIMIT",max-1u,"Q",1u)!=IFS_FS_OK ||
+               core->read(m,"/LIMIT",max-1u,&byte,1u)!=IFS_FS_OK || byte!='Q')
+                return fail("last native double-indirect byte");
+            unsigned before=writes;
+            if(core->write(m,"/LIMIT",max,"X",1u)!=IFS_FS_NO_SPACE ||
+               core->truncate(m,"/LIMIT",max+1u)!=IFS_FS_NO_SPACE || writes!=before)
+                return fail("non-native triple-indirect allocation or size published");
+            if(core->remove(m,"/LIMIT")!=IFS_FS_OK || vol->query(m,&info)!=IFS_FS_OK)
+                return fail("native allocation boundary reclamation");
+        }
         uint8_t data[1024],copy[1024];memset(data,0x37,sizeof(data));
         const uint64_t initial=info.free_bytes;
         if(core->create(m,"/A.BIN",IFS_FS_ENTRY_FILE)!=IFS_FS_OK ||
