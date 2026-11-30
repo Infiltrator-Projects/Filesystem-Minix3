@@ -1324,13 +1324,8 @@ static int format_v3(const IfsFsHostRuntimeV2 *h,uint32_t variant,
     rc=ifs_fs_host_write_bytes_v2(h,first*bs,block,bs);
     if(rc!=IFS_FS_OK)return rc;
     if(h->flush(h->context)!=0)return IFS_FS_IO_ERROR;
-    if(h->logical_sector_bytes<=1024u&&version==3u) {
-        uint8_t journal[MR_JOURNAL_BYTES];
-        mr_encode(journal,(uint32_t)zones,bs,NULL);
-        rc=ifs_fs_host_write_bytes_v2(h,0u,journal,sizeof journal);
-        if(rc!=IFS_FS_OK)return rc;
-        if(h->flush(h->context)!=0)return IFS_FS_IO_ERROR;
-    }
+    /* The original boot area stays empty on new data volumes. Native
+     * ordered relocation and ownership repair need no private journal. */
     if(version==3u){
         format_le32(super,inodes);format_le16(super+6,imap);
         format_le16(super+8,(uint32_t)zmap);format_le16(super+10,(uint32_t)first);

@@ -772,6 +772,7 @@ static int test_format(void)
         }
         if(vol->format(&h,3u,NULL,0u)!=IFS_FS_OK || flushes<3u)
             return fail("V3 format or publication");
+        for(unsigned i=0;i<1024u;++i)if(disk[i])return fail("non-native MINIX boot-area metadata");
         uint32_t v=0;
         IfsFsVolumeInfoV2 info={.structure_bytes=sizeof(info)};
         void *m=NULL;
