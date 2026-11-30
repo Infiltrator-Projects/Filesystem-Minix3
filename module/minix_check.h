@@ -50,7 +50,7 @@ static int mc_claim(MinixCheck *c,uint32_t z,unsigned level,uint64_t valid,int d
     mc_mark(c->owned,bit);
     if(!level)return IFS_FS_OK;
     uint8_t block[4096];uint32_t fan=v->block_bytes/mut_width();
-    int rc=ifs_fs_host_read_bytes_v2(&session.host,(uint64_t)z*v->block_bytes,block,v->block_bytes);
+    int rc=ifs_fs_host_read_bytes_v2(&session.host,(uint64_t)z*v->zone_bytes,block,v->block_bytes);
     if(rc)return rc;
     uint64_t span=1;for(unsigned i=1;i<level;++i)span*=fan;
     for(uint32_t i=0;i<fan;++i){
@@ -77,7 +77,7 @@ static int mc_data(CheckNode *n,uint64_t k,uint32_t *zone)
     for(unsigned i=0;i<level;++i){
         if(z<v->first_data_zone||z>=v->zone_count)return IFS_FS_CORRUPT;
         uint8_t raw[4];int rc=ifs_fs_host_read_bytes_v2(&session.host,
-            (uint64_t)z*v->block_bytes+ix[i]*mut_width(),raw,mut_width());
+            (uint64_t)z*v->zone_bytes+ix[i]*mut_width(),raw,mut_width());
         if(rc)return rc;
         z=mut_ptr(raw);
     }
@@ -123,7 +123,7 @@ static int mc_walk(MinixCheck *c,uint32_t id)
     CheckNode n;int rc=mc_node(id,&n);if(rc)return rc;
     unsigned mode=n.mode&0xf000u;
     if(!mc_payload(mode))return n.size?IFS_FS_CORRUPT:IFS_FS_OK;
-    uint64_t left=((uint64_t)n.size+v->block_bytes-1u)/v->block_bytes,span=1;
+    uint64_t left=((uint64_t)n.size+v->zone_bytes-1u)/v->zone_bytes,span=1;
     unsigned slots=v->version==1u?9u:10u;
     for(unsigned i=0;i<slots;++i){
         unsigned level=i<7u?0u:i-6u;
@@ -140,8 +140,8 @@ static int mc_walk(MinixCheck *c,uint32_t id)
     uint8_t block[4096];uint32_t bs=v->block_bytes;
     for(uint64_t pos=0;pos<n.size;pos+=bs){
         if(mc_cancel())return IFS_FS_BUSY;
-        uint32_t z;rc=mc_data(&n,pos/bs,&z);if(rc)return rc;
-        rc=ifs_fs_host_read_bytes_v2(&session.host,(uint64_t)z*bs,block,bs);if(rc)return rc;
+        uint32_t z;rc=mc_data(&n,pos/v->zone_bytes,&z);if(rc)return rc;
+        rc=ifs_fs_host_read_bytes_v2(&session.host,(uint64_t)z*v->zone_bytes+pos%v->zone_bytes,block,bs);if(rc)return rc;
         uint32_t used=(uint32_t)((uint64_t)n.size-pos<bs?(uint64_t)n.size-pos:bs);
         for(uint32_t off=0;off<used;off+=width){
             const uint8_t *d=block+off;uint32_t child=mut_dirid(d);
@@ -150,7 +150,7 @@ static int mc_walk(MinixCheck *c,uint32_t id)
             if(pos+off<2u*width){
                 unsigned dot=(pos+off==0)?1u:2u;
                 if(len!=dot||name[0]!='.'||(dot==2u&&name[1]!='.'))return IFS_FS_CORRUPT;
-                rc=mc_dot(c,z,off,child,dot==1u?id:c->parent[id]);if(rc)return rc;
+                rc=mc_dot(c,(z<<v->zone_shift)+(uint32_t)((pos%v->zone_bytes)/bs),off,child,dot==1u?id:c->parent[id]);if(rc)return rc;
                 continue;
             }
             if(!child)continue;
@@ -172,8 +172,8 @@ static int mc_incoming(MinixCheck *c,uint32_t id,CheckNode *n)
     uint8_t block[4096];
     for(uint64_t pos=0;pos<n->size;pos+=bs){
         if(mc_cancel())return IFS_FS_BUSY;
-        uint32_t z;int rc=mc_data(n,pos/bs,&z);if(rc)return rc;
-        rc=ifs_fs_host_read_bytes_v2(&session.host,(uint64_t)z*bs,block,bs);if(rc)return rc;
+        uint32_t z;int rc=mc_data(n,pos/v->zone_bytes,&z);if(rc)return rc;
+        rc=ifs_fs_host_read_bytes_v2(&session.host,(uint64_t)z*v->zone_bytes+pos%v->zone_bytes,block,bs);if(rc)return rc;
         uint32_t used=(uint32_t)((uint64_t)n->size-pos<bs?(uint64_t)n->size-pos:bs);
         for(uint32_t off=0;off<used;off+=width){
             if(pos+off<2u*width)continue;
@@ -230,8 +230,8 @@ static int mc_root_slot(Mutation *t,uint8_t *root,const char *name,uint64_t *slo
     *slot=mut_size(root);*exists=0;
     size_t len=strlen(name);
     for(uint64_t at=0;at<mut_size(root);at+=width){
-        uint32_t z;int rc=mut_zone(t,root,at/bs,0,&z);if(rc||!z)return rc?rc:IFS_FS_CORRUPT;
-        MutPatch *p;rc=mut_patch(t,z,&p);if(rc)return rc;
+        uint32_t z;int rc=mut_zone(t,root,at/session.media.zone_bytes,0,&z);if(rc||!z)return rc?rc:IFS_FS_CORRUPT;
+        MutPatch *p;rc=mut_patch(t,(z<<session.media.zone_shift)+(uint32_t)((at%session.media.zone_bytes)/bs),&p);if(rc)return rc;
         uint8_t *d=p->after+at%bs;
         if(!mut_dirid(d)){if(*slot==mut_size(root))*slot=at;continue;}
         if(!memcmp(d+prefix,name,len)&&(len==session.media.name_bytes||!d[prefix+len])){*exists=1;return IFS_FS_OK;}

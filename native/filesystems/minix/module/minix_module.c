@@ -100,26 +100,30 @@ static int mount_volume(IfsMinixVolume *v, const IfsMinixIo *io)
     }
     if (block_bytes < BLOCK_MIN || block_bytes > 4096u ||
         (block_bytes & (block_bytes - 1u)) != 0u ||
-        logzone != 0u || !ninodes || !imap || !zmap ||
-        first < 5u || zones <= first || !maxsize)
+        logzone > 8u || !ninodes || !imap || !zmap ||
+        first == 0u || zones <= first || !maxsize)
         return -1;
     inode_blocks = (uint32_t)(((uint64_t)ninodes * inode_bytes +
                                block_bytes - 1u) / block_bytes);
     inode_table = 2u + (uint64_t)imap + zmap;
-    if (inode_table + inode_blocks > first ||
-        (uint64_t)zones * block_bytes > io->device_bytes)
+    const uint32_t zone_bytes=block_bytes<<logzone;
+    if (inode_table + inode_blocks > ((uint64_t)first<<logzone) ||
+        ((uint64_t)zones<<logzone)>UINT32_MAX ||
+        (uint64_t)zones * zone_bytes > io->device_bytes)
         return -1;
     bitmap_bytes = (uint64_t)imap * block_bytes * 8u;
     if (bitmap_bytes <= ninodes ||
         (uint64_t)zmap * block_bytes * 8u <= zones - first)
         return -1;
     result.io = *io;
-    result.volume_bytes = (uint64_t)zones * block_bytes;
+    result.volume_bytes = (uint64_t)zones * zone_bytes;
     result.version = version;
     result.inode_count = ninodes;
     result.zone_count = zones;
     result.first_data_zone = first;
     result.block_bytes = block_bytes;
+    result.zone_bytes = zone_bytes;
+    result.zone_shift = (uint8_t)logzone;
     result.inode_bytes = inode_bytes;
     result.directory_bytes = dir_bytes;
     result.name_bytes = dir_bytes - (version == 3u ? 4u : 2u);
@@ -175,7 +179,7 @@ static int indirect(const IfsMinixVolume *v, uint32_t pointer,
     if (!next || index >= v->block_bytes / v->pointer_bytes) return -1;
     if (!pointer) { *next = 0u; return 0; }
     if (!zone_allocated(v, pointer)) return -1;
-    pos = (uint64_t)pointer * v->block_bytes +
+    pos = (uint64_t)pointer * v->zone_bytes +
           (uint64_t)index * v->pointer_bytes;
     if (read_at(v, pos, raw, v->pointer_bytes) != 0) return -1;
     *next = v->pointer_bytes == 2u ? u16(raw) : u32(raw);
@@ -247,13 +251,13 @@ static int read_file(const IfsMinixVolume *v, const IfsMinixInode *f,
     for (uint32_t i = 0u; i < 10u; ++i)
         if (live.zone[i] != f->zone[i]) return -1;
     while (bytes) {
-        const uint32_t within = (uint32_t)(position % v->block_bytes);
-        uint32_t take = v->block_bytes - within, zone;
+        const uint32_t within = (uint32_t)(position % v->zone_bytes);
+        uint32_t take = v->zone_bytes - within, zone;
         if (take > bytes) take = bytes;
-        if (data_zone(v, f, position / v->block_bytes, &zone) != 0)
+        if (data_zone(v, f, position / v->zone_bytes, &zone) != 0)
             return -1;
         if (zone) {
-            if (read_at(v, (uint64_t)zone * v->block_bytes + within,
+            if (read_at(v, (uint64_t)zone * v->zone_bytes + within,
                         dst, take) != 0) return -1;
         } else for (uint32_t i = 0u; i < take; ++i) dst[i] = 0u;
         dst += take;
@@ -365,6 +369,7 @@ static int overwrite_existing(const IfsMinixWritableIo *io,
         live_volume.zone_count != expected->zone_count ||
         live_volume.first_data_zone != expected->first_data_zone ||
         live_volume.block_bytes != expected->block_bytes ||
+        live_volume.zone_bytes != expected->zone_bytes ||
         live_volume.inode_bytes != expected->inode_bytes ||
         live_volume.directory_bytes != expected->directory_bytes ||
         live_volume.name_bytes != expected->name_bytes ||
@@ -389,14 +394,14 @@ static int overwrite_existing(const IfsMinixWritableIo *io,
     while (remaining != 0u) {
         uint32_t zone, within, count;
         uint64_t offset;
-        within = (uint32_t)(cursor % live_volume.block_bytes);
-        count = live_volume.block_bytes - within;
+        within = (uint32_t)(cursor % live_volume.zone_bytes);
+        count = live_volume.zone_bytes - within;
         if ((uint64_t)count > remaining) count = (uint32_t)remaining;
         if (data_zone(&live_volume, &live_file,
-                      cursor / live_volume.block_bytes, &zone) != 0 ||
+                      cursor / live_volume.zone_bytes, &zone) != 0 ||
             zone == 0u || !zone_allocated(&live_volume, zone))
             return -1;
-        offset = (uint64_t)zone * live_volume.block_bytes + within;
+        offset = (uint64_t)zone * live_volume.zone_bytes + within;
         if (!bytes_ok(&live_volume, offset, count)) return -1;
         cursor += count;
         remaining -= count;
@@ -407,14 +412,14 @@ static int overwrite_existing(const IfsMinixWritableIo *io,
     while (remaining != 0u) {
         uint32_t zone, within, count;
         uint64_t offset;
-        within = (uint32_t)(cursor % live_volume.block_bytes);
-        count = live_volume.block_bytes - within;
+        within = (uint32_t)(cursor % live_volume.zone_bytes);
+        count = live_volume.zone_bytes - within;
         if ((uint64_t)count > remaining) count = (uint32_t)remaining;
         if (data_zone(&live_volume, &live_file,
-                      cursor / live_volume.block_bytes, &zone) != 0 ||
+                      cursor / live_volume.zone_bytes, &zone) != 0 ||
             zone == 0u || !zone_allocated(&live_volume, zone))
             return -1;
-        offset = (uint64_t)zone * live_volume.block_bytes + within;
+        offset = (uint64_t)zone * live_volume.zone_bytes + within;
         if (!bytes_ok(&live_volume, offset, count) ||
             io->write_at(io->read.user, offset, source, count) != 0)
             return -1;

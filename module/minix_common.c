@@ -187,7 +187,7 @@ static void describe(IfsFsVolumeInfoV2 *info)
     info->total_bytes=session.media.volume_bytes;
     /* Only the verified data-zone allocation bitmap is counted. */
     info->free_bytes=session.verified_free_zones*
-                     session.media.block_bytes;
+                     session.media.zone_bytes;
 }
 static int mount_volume(const IfsFsHostRuntimeV2 *h,void **out,
                         IfsFsVolumeInfoV2 *info)
@@ -531,7 +531,7 @@ static void mut_release(Mutation *t)
 }
 static int mut_patch(Mutation *t,uint32_t block,MutPatch **out)
 {
-    if(block>=session.media.zone_count)return IFS_FS_CORRUPT;
+    if((uint64_t)block>=((uint64_t)session.media.zone_count<<session.media.zone_shift))return IFS_FS_CORRUPT;
     for(MutPatch *p=t->head;p;p=p->next)
         if(p->block==block){*out=p;return IFS_FS_OK;}
     const uint32_t bs=mut_blocksize();
@@ -614,10 +614,12 @@ static int mut_alloc(Mutation *t,int zone,uint32_t *out)
                 if(t->allocated>=session.verified_free_zones+t->freed)return IFS_FS_CORRUPT;
                 ++t->allocated;
                 t->hint=n==hi?lo:n+1u;
-                MutPatch *p;
-                rc=mut_patch(t,n,&p);
-                if(rc!=IFS_FS_OK)return rc;
-                memset(p->after,0,v->block_bytes);p->dirty=1;
+                for(uint32_t b=0;b<(1u<<v->zone_shift);++b){
+                    MutPatch *p;
+                    rc=mut_patch(t,(n<<v->zone_shift)+b,&p);
+                    if(rc!=IFS_FS_OK)return rc;
+                    memset(p->after,0,v->block_bytes);p->dirty=1;
+                }
             }
             return IFS_FS_OK;
         }
@@ -648,9 +650,9 @@ static void mut_setlinks(uint8_t *raw,unsigned n){if(session.media.version==1u)r
 static unsigned mut_linkmax(void){return 32767u;}
 /* Original MINIX maps seven direct zones and two levels of indirection.
  * Slot nine is retained for reading Linux-extension media, not new allocation. */
-static uint64_t native_file_limit(uint32_t bs,uint32_t width)
+static uint64_t native_file_limit(uint32_t bs,uint32_t width,uint32_t zs)
 {
-    const uint64_t n=bs/width,limit=(7u+n+n*n)*bs;
+    const uint64_t n=bs/width,limit=(7u+n+n*n)*zs;
     return limit>UINT32_MAX?UINT32_MAX:limit;
 }
 static uint32_t mut_size(const uint8_t *raw){return mut_get32(raw+(session.media.version==1u?4u:8u));}
@@ -687,7 +689,7 @@ static int mut_zone(Mutation *t,uint8_t *inode,uint64_t logical,
             if(!used)return IFS_FS_CORRUPT;
         }
         if(level==levels){*out=value;return IFS_FS_OK;}
-        int rc=mut_patch(t,value,&owner);
+        int rc=mut_patch(t,value<<session.media.zone_shift,&owner);
         if(rc!=IFS_FS_OK)return rc;
         ptr=owner->after+mut_width()*indexes[level];
     }
@@ -736,7 +738,7 @@ static int mut_prune(Mutation *t,uint8_t *ptr,unsigned level,uint64_t keep)
     if(z<session.media.first_data_zone||z>=session.media.zone_count)return IFS_FS_CORRUPT;
     int used=0,rc=mut_bit(t,1,z-session.media.first_data_zone+1u,0,&used);
     if(rc||!used)return rc?rc:IFS_FS_CORRUPT;
-    MutPatch *p;rc=mut_patch(t,z,&p);if(rc)return rc;
+    MutPatch *p;rc=mut_patch(t,z<<session.media.zone_shift,&p);if(rc)return rc;
     int nonempty=0;
     for(uint32_t i=0;i<n;++i){
         uint8_t *q=p->after+i*mut_width();uint32_t before=mut_ptr(q);
@@ -751,20 +753,24 @@ static int mut_prune(Mutation *t,uint8_t *ptr,unsigned level,uint64_t keep)
 }
 static int mut_zero_tail(Mutation *t,uint8_t *raw,uint64_t size)
 {
-    uint32_t bs=mut_blocksize(),within=(uint32_t)(size%bs),zone;
+    uint32_t bs=mut_blocksize(),zs=session.media.zone_bytes,within=(uint32_t)(size%zs),zone;
     if(!within)return IFS_FS_OK;
-    int rc=mut_zone(t,raw,size/bs,0,&zone);if(rc||!zone)return rc;
-    MutPatch *p;rc=mut_patch(t,zone,&p);if(rc)return rc;
-    memset(p->after+within,0,bs-within);p->dirty=1;return IFS_FS_OK;
+    int rc=mut_zone(t,raw,size/zs,0,&zone);if(rc||!zone)return rc;
+    while(within<zs){
+        MutPatch *p;rc=mut_patch(t,(zone<<session.media.zone_shift)+within/bs,&p);if(rc)return rc;
+        uint32_t off=within%bs;
+        memset(p->after+off,0,bs-off);p->dirty=1;within+=bs-off;
+    }
+    return IFS_FS_OK;
 }
 static int mut_resize(Mutation *t,uint8_t *raw,uint64_t size)
 {
-    uint64_t old=mut_size(raw),bs=mut_blocksize();
+    uint64_t old=mut_size(raw),bs=mut_blocksize(),zs=session.media.zone_bytes;
     if(size>session.media.max_file_bytes||size>UINT32_MAX||
-       (size>old&&size>native_file_limit((uint32_t)bs,mut_width())))return IFS_FS_NO_SPACE;
+       (size>old&&size>native_file_limit((uint32_t)bs,mut_width(),(uint32_t)zs)))return IFS_FS_NO_SPACE;
     int rc=IFS_FS_OK;
     if(size<old){
-        uint64_t keep=(size+bs-1u)/bs,span=1;
+        uint64_t keep=(size+zs-1u)/zs,span=1;
         unsigned slots=session.media.version==1u?9u:10u;
         for(unsigned i=0;i<slots;++i){
             unsigned level=i<7u?0u:i-6u;
@@ -782,7 +788,7 @@ static int mut_write(Mutation *t,uint8_t *raw,uint64_t at,const void *data,uint3
 {
     const uint8_t *source=data;
     uint32_t bs=mut_blocksize();
-    uint64_t limit=native_file_limit(bs,mut_width());
+    uint64_t limit=native_file_limit(bs,mut_width(),session.media.zone_bytes);
     if(limit>session.media.max_file_bytes)limit=session.media.max_file_bytes;
     if(at>limit||bytes>limit-at)return IFS_FS_NO_SPACE;
     uint64_t end=at+bytes;
@@ -790,8 +796,8 @@ static int mut_write(Mutation *t,uint8_t *raw,uint64_t at,const void *data,uint3
     while(bytes){
         uint32_t z,within=(uint32_t)(at%bs),take=bs-within;
         if(take>bytes)take=bytes;
-        int rc=mut_zone(t,raw,at/bs,1,&z);if(rc)return rc;
-        MutPatch *p;rc=mut_patch(t,z,&p);if(rc)return rc;
+        int rc=mut_zone(t,raw,at/session.media.zone_bytes,1,&z);if(rc)return rc;
+        MutPatch *p;rc=mut_patch(t,(z<<session.media.zone_shift)+(uint32_t)((at%session.media.zone_bytes)/bs),&p);if(rc)return rc;
         memcpy(p->after+within,source,take);p->dirty=1;
         at+=take;source+=take;bytes-=take;
     }
@@ -1065,10 +1071,10 @@ static int map_file(void *volume,const char *path,uint64_t first,
     rc=resolve(path,&inode,NULL,NULL);
     if(rc)return rc;
     if((inode.mode&0xf000u)!=IFS_MINIX_MODE_REGULAR ||
-       !session.media.block_bytes)
+       !session.media.zone_bytes)
         return IFS_FS_UNSUPPORTED;
-    total=((uint64_t)inode.size_bytes+session.media.block_bytes-1u)/
-          session.media.block_bytes;
+    total=((uint64_t)inode.size_bytes+session.media.zone_bytes-1u)/
+          session.media.zone_bytes;
     if(first>=total)return IFS_FS_END;
     count=total-first;
     if(count>capacity)count=capacity;
@@ -1078,18 +1084,18 @@ static int map_file(void *volume,const char *path,uint64_t first,
         if(ifs_minix_data_zone(&session.media,&inode,first+i,&zones[i])!=0)
             return IFS_FS_CORRUPT;
         if(!zones[i])continue;
-        position=(uint64_t)zones[i]*session.media.block_bytes;
+        position=(uint64_t)zones[i]*session.media.zone_bytes;
         if(position>=session.media.volume_bytes ||
-           session.media.block_bytes>session.media.volume_bytes-position)
+           session.media.zone_bytes>session.media.volume_bytes-position)
             return IFS_FS_CORRUPT;
     }
     for(uint64_t i=0u;i<count;++i) {
-        const uint64_t logical=(first+i)*session.media.block_bytes;
+        const uint64_t logical=(first+i)*session.media.zone_bytes;
         const uint64_t remaining=(uint64_t)inode.size_bytes-logical;
         out[i].logical_offset=logical;
-        out[i].physical_offset=(uint64_t)zones[i]*session.media.block_bytes;
-        out[i].length=remaining<session.media.block_bytes?
-                      remaining:session.media.block_bytes;
+        out[i].physical_offset=(uint64_t)zones[i]*session.media.zone_bytes;
+        out[i].length=remaining<session.media.zone_bytes?
+                      remaining:session.media.zone_bytes;
         out[i].flags=zones[i]?0u:IFS_FS_EXTENT_HOLE;
         out[i].reserved=0u;
     }
@@ -1174,11 +1180,11 @@ static int allocation_map(void *volume,uint64_t first,IfsFsAllocationRangeV2 *ra
         if(mr_test_bit(zmap,bit)!=mr_test_bit(owned,bit)){rc=IFS_FS_CORRUPT;goto done;}
         if(!mr_test_bit(zmap,bit))++free_zones;
     }
-    if(free_zones!=session.verified_free_zones || (uint64_t)v->zone_count*bs>h->volume_bytes){
+    if(free_zones!=session.verified_free_zones || (uint64_t)v->zone_count*v->zone_bytes>h->volume_bytes){
         rc=IFS_FS_CORRUPT;goto done;
     }
-    rc=bitmap_page(first,h->volume_bytes,(uint64_t)v->first_data_zone*bs,
-                   (uint64_t)v->zone_count*bs,bs,zmap,ranges,capacity,written);
+    rc=bitmap_page(first,h->volume_bytes,(uint64_t)v->first_data_zone*v->zone_bytes,
+                   (uint64_t)v->zone_count*v->zone_bytes,v->zone_bytes,zmap,ranges,capacity,written);
 done:
     if(imap)h->release(h->context,imap);
     if(zmap)h->release(h->context,zmap);
@@ -1257,7 +1263,16 @@ static int format_v3(const IfsFsHostRuntimeV2 *h,uint32_t variant,
     if(bs>4096u || h->volume_bytes%bs ||
        h->volume_bytes/bs<64u || h->volume_bytes/bs>UINT32_MAX)
         return IFS_FS_UNSUPPORTED;
-    const uint64_t zones=h->volume_bytes/bs;
+    uint32_t shift=0;const void *opts=NULL;uint32_t optbytes=0;
+    int opt_rc=ifs_fs_host_options_v2(h,"minix3",&opts,&optbytes);
+    if(opt_rc==IFS_FS_OK){
+        uint32_t values[2];if(optbytes!=sizeof values)return IFS_FS_INVALID;
+        memcpy(values,opts,sizeof values);if(values[0]!=1u||values[1]>8u)return IFS_FS_INVALID;
+        shift=values[1];
+    }else if(opt_rc!=IFS_FS_NOT_FOUND)return opt_rc;
+    const uint32_t zs=bs<<shift;
+    if(h->volume_bytes%zs || h->volume_bytes/zs<8u)return IFS_FS_UNSUPPORTED;
+    const uint64_t zones=h->volume_bytes/zs;
     if(version==1u&&zones>UINT16_MAX)return IFS_FS_UNSUPPORTED;
     const uint32_t bits=bs*8u;
     /* Reserve roughly one inode per four zones; cap metadata so the
@@ -1271,10 +1286,10 @@ static int format_v3(const IfsFsHostRuntimeV2 *h,uint32_t variant,
     const uint64_t base=2u+imap+itable;
     /* Find the smallest bitmap covering the data region, including its
      * reserved bit zero. Its own size reduces the size of that region. */
-    while(zmap>1u && base+zmap-1u<zones &&
-          (zmap-1u)*bits>=zones-(base+zmap-1u)+1u)
+    while(zmap>1u && ((base+zmap-1u+(1u<<shift)-1u)>>shift)<zones &&
+          (zmap-1u)*bits>=zones-((base+zmap-1u+(1u<<shift)-1u)>>shift)+1u)
         --zmap;
-    const uint64_t first=base+zmap;
+    const uint64_t first=(base+zmap+(1u<<shift)-1u)>>shift;
     if(!zmap || zmap>UINT16_MAX || first>UINT16_MAX ||
        first>=zones || zmap*bits<zones-first+1u)
         return IFS_FS_UNSUPPORTED;
@@ -1332,21 +1347,26 @@ static int format_v3(const IfsFsHostRuntimeV2 *h,uint32_t variant,
     if(version==3u){format_le32(block,1u);format_le32(block+dir_bytes,1u);}
     else{format_le16(block,1u);format_le16(block+dir_bytes,1u);}
     block[prefix]='.';block[dir_bytes+prefix]='.';block[dir_bytes+prefix+1]='.';
-    rc=ifs_fs_host_write_bytes_v2(h,first*bs,block,bs);
+    rc=ifs_fs_host_write_bytes_v2(h,first*zs,block,bs);
     if(rc!=IFS_FS_OK)return rc;
+    memset(block,0,bs);
+    for(uint32_t b=1;b<(1u<<shift);++b){
+        rc=ifs_fs_host_write_bytes_v2(h,first*zs+(uint64_t)b*bs,block,bs);
+        if(rc!=IFS_FS_OK)return rc;
+    }
     if(h->flush(h->context)!=0)return IFS_FS_IO_ERROR;
     /* The original boot area stays empty on new data volumes. Native
      * ordered relocation and ownership repair need no private journal. */
     if(version==3u){
         format_le32(super,inodes);format_le16(super+6,imap);
-        format_le16(super+8,(uint32_t)zmap);format_le16(super+10,(uint32_t)first);
-        format_le32(super+16,(uint32_t)native_file_limit(bs,4u));format_le32(super+20,(uint32_t)zones);
+        format_le16(super+8,(uint32_t)zmap);format_le16(super+10,(uint32_t)first);format_le16(super+12,shift);
+        format_le32(super+16,(uint32_t)native_file_limit(bs,4u,zs));format_le32(super+20,(uint32_t)zones);
         format_le16(super+24,0x4d5au);format_le16(super+28,bs);
     }else{
         format_le16(super,inodes);format_le16(super+2,version==1u?(uint32_t)zones:0u);
         format_le16(super+4,imap);format_le16(super+6,(uint32_t)zmap);
-        format_le16(super+8,(uint32_t)first);
-        format_le32(super+12,(uint32_t)native_file_limit(bs,version==1u?2u:4u));
+        format_le16(super+8,(uint32_t)first);format_le16(super+10,shift);
+        format_le32(super+12,(uint32_t)native_file_limit(bs,version==1u?2u:4u,zs));
         format_le16(super+16,version==1u?(short_names?0x137fu:0x138fu):(short_names?0x2468u:0x2478u));
         format_le16(super+18,1u); /* MINIX_VALID_FS */
         if(version==2u)format_le32(super+20,(uint32_t)zones);

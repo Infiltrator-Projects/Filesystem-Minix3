@@ -69,7 +69,7 @@ static int mr_journal_read(MrIntent *intent,int *state)
 {
     uint8_t raw[MR_JOURNAL_BYTES];
     *state=0;
-    if(session.media.version!=3u || session.host.logical_sector_bytes>1024u)
+    if(session.media.version!=3u || session.media.zone_shift || session.host.logical_sector_bytes>1024u)
         return IFS_FS_OK;
     int rc=mr_read(0,raw,sizeof raw);
     if(rc!=IFS_FS_OK)return rc;
@@ -122,7 +122,7 @@ static int mr_pointer(uint32_t inode,uint32_t logical,uint64_t *at,uint32_t *zon
     IfsMinixInode f;
     if(native()->inode(v,inode,&f)!=0)return IFS_FS_CORRUPT;
     if((f.mode&0xf000u)!=IFS_MINIX_MODE_REGULAR ||
-       (uint64_t)logical*v->block_bytes>=f.size_bytes)return IFS_FS_CORRUPT;
+       (uint64_t)logical*v->zone_bytes>=f.size_bytes)return IFS_FS_CORRUPT;
     const uint64_t n=v->block_bytes/v->pointer_bytes;
     uint64_t k=logical,ix[3]={0};unsigned slot,levels=0;
     if(k<7u)slot=(unsigned)k;
@@ -139,7 +139,7 @@ static int mr_pointer(uint32_t inode,uint32_t logical,uint64_t *at,uint32_t *zon
         int rc=mr_bit(*zone,-1,&used);
         if(rc!=IFS_FS_OK)return rc;
         if(!used)return IFS_FS_CORRUPT;
-        *at=(uint64_t)*zone*v->block_bytes+v->pointer_bytes*ix[i];
+        *at=(uint64_t)*zone*v->zone_bytes+v->pointer_bytes*ix[i];
         uint8_t raw[4];rc=mr_read(*at,raw,v->pointer_bytes);
         if(rc!=IFS_FS_OK)return rc;
         *zone=mut_ptr(raw);
@@ -151,10 +151,14 @@ static int mr_compare(uint32_t old_zone,uint32_t new_zone,int copy)
     const uint32_t bs=session.media.block_bytes;
     uint8_t *data=session.host.allocate(session.host.context,(size_t)bs*2u);
     if(!data)return IFS_FS_NO_MEMORY;
-    int rc=mr_read((uint64_t)old_zone*bs,data,bs);
-    if(rc==IFS_FS_OK && copy)rc=mr_write((uint64_t)new_zone*bs,data,bs);
-    if(rc==IFS_FS_OK)rc=mr_read((uint64_t)new_zone*bs,data+bs,bs);
-    if(rc==IFS_FS_OK && memcmp(data,data+bs,bs))rc=IFS_FS_CORRUPT;
+    const uint32_t zs=session.media.zone_bytes;
+    int rc=IFS_FS_OK;
+    for(uint32_t off=0;off<zs&&rc==IFS_FS_OK;off+=bs){
+        rc=mr_read((uint64_t)old_zone*zs+off,data,bs);
+        if(rc==IFS_FS_OK && copy)rc=mr_write((uint64_t)new_zone*zs+off,data,bs);
+        if(rc==IFS_FS_OK)rc=mr_read((uint64_t)new_zone*zs+off,data+bs,bs);
+        if(rc==IFS_FS_OK && memcmp(data,data+bs,bs))rc=IFS_FS_CORRUPT;
+    }
     session.host.release(session.host.context,data);
     return rc;
 }
@@ -220,7 +224,7 @@ static int mr_claim(uint32_t zone,unsigned depth,const uint8_t *allocated,
     const uint32_t bs=session.media.block_bytes;
     uint8_t *block=session.host.allocate(session.host.context,bs);
     if(!block)return IFS_FS_NO_MEMORY;
-    int rc=mr_read((uint64_t)zone*bs,block,bs);
+    int rc=mr_read((uint64_t)zone*session.media.zone_bytes,block,bs);
     for(uint32_t i=0u;rc==IFS_FS_OK && i<bs;i+=mut_width())
         rc=mr_claim(mut_ptr(block+i),depth-1u,allocated,owned);
     session.host.release(session.host.context,block);
@@ -274,7 +278,7 @@ static int mr_plan(void *volume,const char *path,uint32_t policy,void **out)
         }
         if(mode!=IFS_MINIX_MODE_REGULAR || !f.size_bytes || (selected && ino!=selected))
             continue;
-        const uint32_t count=(uint32_t)(((uint64_t)f.size_bytes+bs-1u)/bs);
+        const uint32_t count=(uint32_t)(((uint64_t)f.size_bytes+v->zone_bytes-1u)/v->zone_bytes);
         uint32_t prev=0u,allocated=0u;int fragmented=0;
         uint64_t holes=UINT64_C(14695981039346656037);
         for(uint32_t i=0u;i<count;++i) {
@@ -369,8 +373,8 @@ static int mr_execute(void *volume,void *token,uint64_t *moved)
                 if(!rc)rc=mr_bit(old,0,&old_used);
             }
             if(rc!=IFS_FS_OK){session.write_fault=1;return rc;}
-            const uint64_t left=(uint64_t)f->bytes-(uint64_t)k*session.media.block_bytes;
-            *moved+=left<session.media.block_bytes?left:session.media.block_bytes;
+            const uint64_t left=(uint64_t)f->bytes-(uint64_t)k*session.media.zone_bytes;
+            *moved+=left<session.media.zone_bytes?left:session.media.zone_bytes;
         }
     }
     p->executed=1;

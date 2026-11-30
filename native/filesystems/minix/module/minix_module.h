@@ -22,7 +22,8 @@ typedef struct {
     IfsMinixIo io;
     uint64_t volume_bytes;
     uint32_t version, inode_count, zone_count, first_data_zone;
-    uint32_t block_bytes, inode_bytes, directory_bytes, name_bytes;
+    uint32_t block_bytes, zone_bytes, inode_bytes, directory_bytes, name_bytes;
+    uint8_t zone_shift;
     uint32_t inode_table_block, max_file_bytes;
     uint16_t bitmap_inode_blocks, bitmap_zone_blocks;
     uint8_t pointer_bytes;
@@ -59,7 +60,7 @@ const IfsMinixModule *ifs_minix_native_read_ops(void);
 /* Source-internal mapping helper, not an exported compatibility ABI.
  * Returns an allocated bitmap-checked physical zone or a sparse hole (0). */
 int ifs_minix_data_zone(const IfsMinixVolume *, const IfsMinixInode *,
-                        uint64_t logical_block, uint32_t *zone);
+                        uint64_t logical_zone, uint32_t *zone);
 
 /* Source-owned, bounded existing-file overwrite engine. Public operations
  * are exposed through the canonical Common V2 API only.

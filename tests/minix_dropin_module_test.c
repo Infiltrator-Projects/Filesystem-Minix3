@@ -587,7 +587,7 @@ static int run_variant(uint32_t version, uint32_t name_bytes)
     if (version == 3u) w16(disk + BS + 12u, 1u);
     else w16(disk + BS + 10u, 1u);
     if (api->mount(&volume, &io) == 0)
-        return fail("unsupported zone-shift accepted");
+        return fail("truncated multi-block zone volume accepted");
     fixture(version, name_bytes);
     if (version == 3u) w16(disk + BS + 24u, 0u);
     else w16(disk + BS + 16u, 0u);
@@ -727,6 +727,77 @@ static int test_relocation_interruptions(const IfsFsCoreOpsV2 *core,
     memcpy(disk,relocation_baseline,sizeof disk);
     fault_at=UINT32_MAX;
     puts("MINIX native relocation write/flush interruption recovery PASS");
+    return 0;
+}
+static int test_multizone(void)
+{
+    const IfsFsModuleApiV2 *api=infiltrator_filesystem_api_v2();
+    const IfsFsCoreOpsV2 *core=(const void*)ifs_fs_group_v2(api,IFS_FS_GROUP_CORE);
+    const IfsFsVolumeOpsV2 *vol=(const void*)ifs_fs_group_v2(api,IFS_FS_GROUP_VOLUME);
+    const IfsFsDefragOpsV2 *map=(const void*)ifs_fs_group_v2(api,IFS_FS_GROUP_DEFRAG);
+    const IfsFsAllocationOpsV2 *alloc=(const void*)ifs_fs_group_v2(api,IFS_FS_GROUP_ALLOCATION);
+    for(uint32_t shift=1;shift<=2;++shift){
+        uint32_t options[2]={1u,shift},zs=BS<<shift;
+        common_sector=512;memset(disk,0xa5,sizeof disk);writes=flushes=0;
+        IfsFsHostRuntimeV2 h={.abi_version=2,.structure_bytes=sizeof h,
+            .capabilities=IFS_FS_HOST_EXCLUSIVE|IFS_FS_HOST_DURABLE,
+            .volume_bytes=sizeof disk,.logical_sector_bytes=512,.physical_sector_bytes=512,
+            .maximum_transfer_bytes=512,.read_at=common_read,.write_at=format_write,.flush=io_flush,
+            .allocate=common_alloc,.release=common_free,.options_format_id="minix3",
+            .options_data=options,.options_bytes=sizeof options};
+        void *m=NULL;IfsFsVolumeInfoV2 info={.structure_bytes=sizeof info};
+        if(vol->format(&h,3u,NULL,0)!=IFS_FS_OK || disk[BS+12]!=shift ||
+           core->mount(&h,&m,&info)!=IFS_FS_OK || info.total_bytes!=sizeof disk)
+            return fail("native multi-block zone format/mount");
+        uint64_t initial=info.free_bytes;uint8_t data[8192],out[8192];
+        for(uint32_t i=0;i<2u*zs;++i)data[i]=(uint8_t)(i/BS+17u);
+        if(core->create(m,"/A",IFS_FS_ENTRY_FILE)!=IFS_FS_OK ||
+           core->write(m,"/A",0,data,zs)!=IFS_FS_OK ||
+           core->create(m,"/B",IFS_FS_ENTRY_FILE)!=IFS_FS_OK ||
+           core->write(m,"/B",0,data,zs)!=IFS_FS_OK ||
+           core->write(m,"/A",zs,data+zs,zs)!=IFS_FS_OK ||
+           core->read(m,"/A",0,out,2u*zs)!=IFS_FS_OK || memcmp(data,out,2u*zs) ||
+           vol->query(m,&info)!=IFS_FS_OK || info.free_bytes!=initial-3u*zs)
+            return fail("multi-block zone allocation and boundary read/write");
+        IfsFsExtentV2 ext[4];uint32_t count=0;
+        if(map->map(m,"/A",0,ext,4,&count)!=IFS_FS_OK||count!=2||
+           ext[0].length!=zs||ext[1].logical_offset!=zs||ext[0].physical_offset%zs)
+            return fail("multi-block zone extent map");
+        uint64_t errors=0,moved=0;void *plan=NULL;
+        if(vol->check(m,0,&errors)!=IFS_FS_OK||errors||
+           map->plan(m,"/A",0,&plan)!=IFS_FS_OK||
+           map->execute(m,plan,&moved)!=IFS_FS_OK||moved!=2u*zs||
+           map->verify(m,plan)!=IFS_FS_OK)return fail("multi-block zone relocation");
+        map->release_plan(m,plan);
+        if(core->read(m,"/A",0,out,2u*zs)!=IFS_FS_OK||memcmp(data,out,2u*zs))
+            return fail("relocation did not preserve every constituent block");
+        if(core->truncate(m,"/A",BS+1u)!=IFS_FS_OK||
+           core->truncate(m,"/A",zs)!=IFS_FS_OK||
+           core->read(m,"/A",0,out,zs)!=IFS_FS_OK||
+           memcmp(data,out,BS+1u))return fail("multi-block zone truncate/regrow");
+        for(uint32_t i=BS+1u;i<zs;++i)if(out[i])return fail("stale zone tail exposed");
+        if(core->write(m,"/A",7ull*zs+BS,"Z",1)!=IFS_FS_OK||
+           core->read(m,"/A",7ull*zs+BS,out,1)!=IFS_FS_OK||out[0]!='Z')
+            return fail("multi-block indirect zone pointer");
+        if(vol->check(m,0,&errors)!=IFS_FS_OK||errors)return fail("multi-block zone integrity");
+        uint64_t at=0,free_bytes=0;
+        while(at<sizeof disk){
+            IfsFsAllocationRangeV2 ranges[8];count=0;
+            if(alloc->map(m,at,ranges,8,&count)!=IFS_FS_OK||!count)return fail("zone allocation map");
+            for(uint32_t i=0;i<count;++i){
+                if(ranges[i].physical_offset!=at||!ranges[i].length)return fail("zone range coverage");
+                if(ranges[i].state==IFS_FS_SPACE_FREE)free_bytes+=ranges[i].length;
+                at+=ranges[i].length;
+            }
+        }
+        if(vol->query(m,&info)!=IFS_FS_OK||free_bytes!=info.free_bytes||
+           core->unmount(m)!=IFS_FS_OK||core->mount(&h,&m,&info)!=IFS_FS_OK||
+           core->read(m,"/A",7ull*zs+BS,out,1)!=IFS_FS_OK||out[0]!='Z'||
+           core->remove(m,"/A")!=IFS_FS_OK||core->remove(m,"/B")!=IFS_FS_OK||
+           vol->query(m,&info)!=IFS_FS_OK||info.free_bytes!=initial||
+           core->unmount(m)!=IFS_FS_OK)return fail("multi-block zone remount/reclamation");
+    }
+    puts("MINIX native two/four-block zones: format, allocation, indirect, relocation, tail, remount PASS");
     return 0;
 }
 static int test_format(void)
@@ -874,7 +945,7 @@ static int test_format(void)
 int main(void)
 {
 #ifdef IFS_TEST_COMMON_V2
-    if(test_format())return 1;
+    if(test_format()||test_multizone())return 1;
 #endif
     if (run_variant(1u, 14u) || run_variant(1u, 30u) ||
         run_variant(2u, 14u) || run_variant(2u, 30u) ||
