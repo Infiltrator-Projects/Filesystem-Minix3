@@ -9,7 +9,7 @@ permissions:
   contents: read
 jobs:
   minix-uefi:
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, Linux, X64, linux-native]
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4

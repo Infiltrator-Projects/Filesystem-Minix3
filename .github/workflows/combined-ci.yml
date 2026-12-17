@@ -5,7 +5,7 @@ on:
   pull_request:
 jobs:
   minix:
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, Linux, X64, linux-native]
     steps:
       - uses: actions/checkout@v4
       - name: Compile canonical MINIX3.so
@@ -35,3 +35,4 @@ jobs:
           test -f "$stage/System/Filesystems/MINIX3.so"
           test -f "$stage/System/Resources/Documentation/Filesystem-Minix3.pdf"
           test "$(head -c 5 "$stage/System/Resources/Documentation/Filesystem-Minix3.pdf")" = '%PDF-'
+    if: ${{ ((github.event_name != 'pull_request' && github.event_name != 'pull_request_target') || github.event.pull_request.head.repo.full_name == github.repository) }}
