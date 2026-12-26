@@ -144,7 +144,7 @@ jobs:
           tag="v$version"
           # Never replace an immutable tag or publish from another source commit.
           test "$(git rev-parse HEAD)" = "$(git ls-remote origin refs/heads/main | cut -f1)"
-          bash scripts/normalize-v1-release.sh
+          bash scripts/check-release-version.sh
           if gh release view "$tag" --json tagName >/dev/null 2>&1; then
             tag_sha="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --jq '.object.sha')"
             tag_type="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --jq '.object.type')"
