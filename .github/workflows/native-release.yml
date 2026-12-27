@@ -18,14 +18,14 @@ jobs:
           set -euo pipefail
           sudo install -d -m 1777 /Temporary
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential binutils cmake git jq pkg-config libssl-dev libsqlite3-dev dpkg-dev util-linux
+          sudo apt-get install -y --no-install-recommends build-essential binutils cmake git pkg-config libssl-dev libsqlite3-dev dpkg-dev util-linux
       - name: Verify native temporary directory
         shell: bash
         run: test -d /Temporary && test ! -L /Temporary && test -w /Temporary
       - uses: actions/checkout@v4
       - name: Build tools and pinned Common dependencies
         run: |
-          for p in build-essential binutils cmake git jq pkg-config libssl-dev libsqlite3-dev dpkg-dev util-linux; do
+          for p in build-essential binutils cmake git pkg-config libssl-dev libsqlite3-dev dpkg-dev util-linux; do
             status=$(dpkg-query -W -f='${Status}' "$p" 2>/dev/null || true)
             [[ "$status" == 'install ok installed' ]] || { echo "::error::Missing native prerequisite $p"; exit 1; }
           done
@@ -45,10 +45,11 @@ jobs:
       - name: Prove source-first RUN creates CPU-native Debian with one SO and PDF
         run: |
           set -euo pipefail
-          FS_SO="$(jq -er '.module' standalone/config.json)"
-          FS_REPO="$(jq -er '.repository' standalone/config.json)"
-          FS_ABI="$(jq -er '.abi' standalone/config.json)"
-          FS_PDF="$(jq -er '.pdf' standalone/config.json)"
+          . standalone/identity.sh
+          FS_SO=$module
+          FS_REPO=$repository
+          FS_ABI=$abi
+          FS_PDF=$pdf
           run_file="$(find dist -maxdepth 1 -type f -name '*.run' -print -quit)"
           bash "$run_file" --profile aggressive --system-package-mode --build-only --output "$RUNNER_TEMP/native"
           deb_file="$(find "$RUNNER_TEMP/native" -maxdepth 1 -type f -name '*.deb' -print -quit)"
@@ -69,7 +70,7 @@ jobs:
           work=$(mktemp -d)
           trap 'rm -rf "$work"' EXIT
           mkdir -p "$work/include/infiltratr" "$work/portable"
-          curl -fsSL https://raw.githubusercontent.com/Infiltrator-Projects/Libraries/30bc8e5673d41359d55ed397e96f8a686607c965/include/infiltratr/filesystem_module_v2.h -o "$work/include/infiltratr/filesystem_module_v2.h"
+          curl -fsSL https://raw.githubusercontent.com/Infiltrator-Projects/Libraries/cfa9d617eafa219d3e9cdbd0c47b170b06df2588/include/infiltratr/filesystem_module_v2.h -o "$work/include/infiltratr/filesystem_module_v2.h"
           cc -std=c11 -O2 -Wall -Wextra -Wpedantic -Werror -I"$work/include" tests/test_corpus.c -ldl -o "$work/corpus"
           dpkg-deb -x dist/*.deb "$work/portable"
           for root in "$work/portable" "$RUNNER_TEMP/installed"; do
@@ -146,10 +147,10 @@ jobs:
           test "$(git rev-parse HEAD)" = "$(git ls-remote origin refs/heads/main | cut -f1)"
           bash scripts/check-release-version.sh
           if gh release view "$tag" --json tagName >/dev/null 2>&1; then
-            tag_sha="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --jq '.object.sha')"
-            tag_type="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --jq '.object.type')"
+            tag_sha="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --template '{{.object.sha}}')"
+            tag_type="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --template '{{.object.type}}')"
             if [[ "$tag_type" == tag ]]; then
-              tag_sha="$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$tag_sha" --jq '.object.sha')"
+              tag_sha="$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$tag_sha" --template '{{.object.sha}}')"
             fi
             if [[ "$tag_sha" != "$GITHUB_SHA" ]]; then
               echo "Immutable $tag belongs to $tag_sha; no new release without VERSION bump"
