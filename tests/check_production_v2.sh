@@ -8,4 +8,4 @@ if nm -D --defined-only "$target" | grep -E 'infiltrator_filesystem_module_v[12]
  echo 'Previous ABI or native provider exposed by production MINIX.so' >&2
  exit 1
 fi
-readelf -SW "$target" | grep -F '.infiltrator_boot'
+bash "$(dirname "$0")"/check-single-driver.sh "$target"

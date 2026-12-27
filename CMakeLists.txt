@@ -15,21 +15,6 @@ FetchContent_MakeAvailable(infiltratr_common)
 # Common is a link-time dependency; its development files must not be installed
 # by this standalone filesystem package.
 set_property(DIRECTORY "${infiltratr_common_SOURCE_DIR}" PROPERTY EXCLUDE_FROM_ALL TRUE)
-# The independent firmware profile compiles the same Minix V1/V2/V3
-# native disk reader and Common V2 callbacks as the hosted package.
-set(MINIX_FIRMWARE_DIR "${CMAKE_CURRENT_BINARY_DIR}/firmware")
-set(MINIX_FIRMWARE_ELF "${MINIX_FIRMWARE_DIR}/MINIX3.so")
-add_custom_command(OUTPUT "${MINIX_FIRMWARE_ELF}"
- COMMAND "${CMAKE_COMMAND}" -S "${CMAKE_CURRENT_SOURCE_DIR}/module/firmware"
-  -B "${MINIX_FIRMWARE_DIR}" -DCMAKE_BUILD_TYPE=Release
-  "-DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}"
-  "-DCOMMON_INCLUDE_DIR=${infiltratr_common_SOURCE_DIR}/include"
- COMMAND "${CMAKE_COMMAND}" --build "${MINIX_FIRMWARE_DIR}" --parallel 2
- DEPENDS module/firmware/CMakeLists.txt module/firmware/runtime.c
-  module/minix_common.c native/filesystems/minix/module/minix_module.c
-  "${infiltratr_common_SOURCE_DIR}/include/infiltratr/filesystem_module_v2.h"
- VERBATIM)
-add_custom_target(minix-firmware-elf DEPENDS "${MINIX_FIRMWARE_ELF}")
 
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/version.h" "#define LD_VERSION \"${PROJECT_VERSION}\"\n")
 # Production ships Common V2 and the canonical source-owned engine only.
@@ -39,14 +24,6 @@ add_library(minix-driver SHARED
 set_source_files_properties(native/minix_worker.c PROPERTIES COMPILE_DEFINITIONS "main=ifs_minix_worker_main")
 set_source_files_properties(fixtures/minix_codec.c PROPERTIES COMPILE_DEFINITIONS "ldtm_raw_minix=ifs_minix_raw_fixture")
 set_target_properties(minix-driver PROPERTIES PREFIX "" OUTPUT_NAME "MINIX3" SUFFIX ".so")
-add_dependencies(minix-driver minix-firmware-elf)
-set_property(TARGET minix-driver APPEND PROPERTY LINK_DEPENDS "${MINIX_FIRMWARE_ELF}")
-add_custom_command(TARGET minix-driver POST_BUILD
- COMMAND "${CMAKE_OBJCOPY}" --add-section
-  ".infiltrator_boot=${MINIX_FIRMWARE_ELF}"
-  --set-section-flags .infiltrator_boot=readonly
-  "$<TARGET_FILE:minix-driver>"
- VERBATIM)
 target_compile_definitions(minix-driver PRIVATE _GNU_SOURCE _FILE_OFFSET_BITS=64)
 target_compile_options(minix-driver PRIVATE
  -Wall -Wextra -Wpedantic -Werror -fvisibility=hidden)
@@ -58,7 +35,19 @@ target_include_directories(minix-driver PRIVATE
  "${CMAKE_CURRENT_SOURCE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/include"
  "${CMAKE_CURRENT_SOURCE_DIR}/native/filesystems/minix/module"
  "${CMAKE_CURRENT_BINARY_DIR}")
-target_link_libraries(minix-driver PRIVATE InfiltratrCommon::Common)
+# One standalone Common V2 ELF. Boot supplies a read-only host at run time.
+target_sources(minix-driver PRIVATE module/standalone.c)
+set_source_files_properties(module/standalone.c PROPERTIES COMPILE_OPTIONS "-fno-lto")
+set_target_properties(minix-driver PROPERTIES NO_SONAME TRUE)
+target_include_directories(minix-driver PRIVATE "${infiltratr_common_SOURCE_DIR}/include")
+target_compile_options(minix-driver PRIVATE -ffunction-sections -fdata-sections -fvisibility=hidden
+  -ffreestanding -fno-builtin -fno-stack-protector -fno-tree-loop-distribute-patterns -mno-red-zone -mgeneral-regs-only -fcf-protection=none -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0)
+target_link_options(minix-driver PRIVATE
+  -ffreestanding -fno-builtin -fno-stack-protector -fno-tree-loop-distribute-patterns -mno-red-zone -mgeneral-regs-only -fcf-protection=none -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0
+  -nostdlib -Wl,-Bsymbolic,-z,defs,-z,noexecstack,-z,relro,-z,now,-z,nopack-relative-relocs,-z,max-page-size=4096 -Wl,--gc-sections)
+add_custom_command(TARGET minix-driver POST_BUILD
+  COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/check-single-driver.sh" "$<TARGET_FILE:minix-driver>"
+  VERBATIM)
 if(BUILD_TESTING)
  add_executable(minix-native-test
    tests/test_minix_native.c native/minix_native.c tests/generic_test_io.c)
