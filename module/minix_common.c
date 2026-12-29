@@ -3,6 +3,7 @@
  * ON-DISK parser and bounded existing-data writer. Disk format versions
  * are independent of the Common filesystem ABI.
  */
+#include <infiltratr/filesystem_partition_provider_v2.h>
 #include <infiltratr/filesystem_module_v2.h>
 #include <stdatomic.h>
 
@@ -1562,8 +1563,9 @@ static const IfsFsGroupHeaderV2 *query_group(
 }
 __attribute__((used,retain,section(".ifsmeta")))
 static const char identity[]="IFS-MODULE:minix3:common2";
-static const IfsFsModuleApiV2 api={
-    IFS_FS_COMMON_ABI_V2,sizeof(IfsFsModuleApiV2),"minix3",
+static const IfsPartitionModuleV2 api = {
+    {
+    IFS_FS_COMMON_ABI_V2,sizeof(IfsPartitionModuleV2),"minix3",
 #if defined(IFS_MINIX_FIRMWARE_BUILD)
     IFS_FS_PROFILE_FREESTANDING|IFS_FS_PROFILE_FIRMWARE,
 #else
@@ -1576,9 +1578,11 @@ static const IfsFsModuleApiV2 api={
         IFS_FS_GROUP_BIT(IFS_FS_GROUP_ALLOCATION)|IFS_FS_GROUP_BIT(IFS_FS_GROUP_HANDLES)|IFS_FS_GROUP_BIT(IFS_FS_GROUP_FORMAT_PROFILE)|
 #endif
         IFS_FS_GROUP_BIT(IFS_FS_GROUP_METADATA),query_group
+},
+    IFS_PARTITION_PROVIDER_V2
 };
 __attribute__((visibility("default")))
 const IfsFsModuleApiV2 *infiltrator_filesystem_api_v2(void)
 {
-    return &api;
+    return &api.base;
 }

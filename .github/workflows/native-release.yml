@@ -70,7 +70,9 @@ jobs:
           work=$(mktemp -d)
           trap 'rm -rf "$work"' EXIT
           mkdir -p "$work/include/infiltratr" "$work/portable"
-          curl -fsSL https://raw.githubusercontent.com/Infiltrator-Projects/Libraries/cfa9d617eafa219d3e9cdbd0c47b170b06df2588/include/infiltratr/filesystem_module_v2.h -o "$work/include/infiltratr/filesystem_module_v2.h"
+          curl -fsSL https://raw.githubusercontent.com/Infiltrator-Projects/Libraries/b30c84e3544629a14b84e9af04d61aa3161ee340/include/infiltratr/filesystem_module_v2.h -o "$work/include/infiltratr/filesystem_module_v2.h"
+          curl -fsSL https://raw.githubusercontent.com/Infiltrator-Projects/Libraries/b30c84e3544629a14b84e9af04d61aa3161ee340/include/infiltratr/filesystem_partition_v2.h -o "$work/include/infiltratr/filesystem_partition_v2.h"
+          curl -fsSL https://raw.githubusercontent.com/Infiltrator-Projects/Libraries/b30c84e3544629a14b84e9af04d61aa3161ee340/include/infiltratr/filesystem_partition_provider_v2.h -o "$work/include/infiltratr/filesystem_partition_provider_v2.h"
           cc -std=c11 -O2 -Wall -Wextra -Wpedantic -Werror -I"$work/include" tests/test_corpus.c -ldl -o "$work/corpus"
           dpkg-deb -x dist/*.deb "$work/portable"
           for root in "$work/portable" "$RUNNER_TEMP/installed"; do
