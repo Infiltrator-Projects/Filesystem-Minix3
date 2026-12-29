@@ -3,7 +3,7 @@
  * ON-DISK parser and bounded existing-data writer. Disk format versions
  * are independent of the Common filesystem ABI.
  */
-#include <infiltratr/filesystem_partition_provider_v2.h>
+#include "filesystem_partition_provider_v2.h"
 #include <infiltratr/filesystem_module_v2.h>
 #include <stdatomic.h>
 
