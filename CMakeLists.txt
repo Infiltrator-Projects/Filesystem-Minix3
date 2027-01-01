@@ -68,7 +68,7 @@ if(BUILD_TESTING)
   COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_production_v2.sh"
           "$<TARGET_FILE:minix-driver>")
 endif()
-install(TARGETS minix-driver LIBRARY DESTINATION /System/Filesystems)
+install(FILES "$<TARGET_FILE:minix-driver>" DESTINATION /System/Libraries/Filesystems RENAME "Minix 3.so")
 # Runtime payload: one filesystem shared object and its single PDF manual.
 install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/docs/Minix.pdf"
-        DESTINATION /System/Resources/Documentation RENAME Filesystem-Minix3.pdf)
+        DESTINATION /System/Resources/Manuals/Filesystems RENAME "Minix 3.pdf")

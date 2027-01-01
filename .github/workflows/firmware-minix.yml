@@ -25,7 +25,7 @@ jobs:
         run: |
           set -euo pipefail
           DESTDIR="$RUNNER_TEMP/stage" cmake --install build/firmware-ci
-          module="$RUNNER_TEMP/stage/System/Filesystems/MINIX3.so"
+          module="$RUNNER_TEMP/stage/System/Libraries/Filesystems/Minix 3.so"
           test -s "$module"
           cmp "$module" build/firmware-ci/MINIX3.so
           bash tests/check-freestanding-v2.sh "$module"
